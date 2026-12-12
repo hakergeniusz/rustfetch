@@ -23,61 +23,84 @@ struct User {
     login_time_ms: u64,
 }
 
-/// ut_user/ut_host are NUL-padded char arrays.
+/// NUL-padded fixed-size char array field from a utmp record.
 #[cfg(target_os = "linux")]
-fn c_array_str(bytes: &[libc::c_char]) -> String {
+fn c_array_str(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let bytes: Vec<u8> = bytes[..end].iter().map(|&b| b as u8).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// detectByUtmp: USER_PROCESS entries; a newer login of the same user
-/// replaces the older one.
+/// detectByUtmp: USER_PROCESS entries from the utmp file; a newer login
+/// of the same user replaces the older one. The file is parsed manually
+/// (record layout from libc::utmpx field offsets, which are arch-correct),
+/// replacing getutxent's static-buffer iteration.
 #[cfg(target_os = "linux")]
 fn detect_by_utmp() -> Vec<User> {
     let mut users: Vec<User> = Vec::new();
-    unsafe {
-        libc::setutxent();
-        loop {
-            let entry = libc::getutxent();
-            if entry.is_null() {
-                break;
-            }
-            let entry = &*entry;
-            if entry.ut_type != libc::USER_PROCESS {
-                continue;
-            }
-            let name = c_array_str(&entry.ut_user);
-            let login_time_ms =
-                (entry.ut_tv.tv_sec as u64) * 1000 + (entry.ut_tv.tv_usec as u64) / 1000;
-            if let Some(user) = users.iter_mut().find(|user| user.name == name) {
-                if login_time_ms > user.login_time_ms {
-                    user.host = c_array_str(&entry.ut_host);
-                    user.session_name = c_array_str(&entry.ut_line);
-                    fill_utmp_ip(user, entry);
-                    user.login_time_ms = login_time_ms;
-                }
-            } else {
-                let mut user = User {
-                    name,
-                    host: c_array_str(&entry.ut_host),
-                    session_name: c_array_str(&entry.ut_line),
-                    client_ip: String::new(),
-                    login_time_ms,
-                };
-                fill_utmp_ip(&mut user, entry);
-                users.push(user);
-            }
+    let Ok(content) = std::fs::read("/var/run/utmp") else {
+        return users;
+    };
+    let record = std::mem::size_of::<libc::utmpx>();
+    if record == 0 {
+        return users;
+    }
+    fn field(rec: &[u8], offset: usize, len: usize) -> &[u8] {
+        rec.get(offset..offset + len).unwrap_or(&[])
+    }
+    let read_i16 = |rec: &[u8], offset: usize| -> i16 {
+        let b = field(rec, offset, 2);
+        i16::from_le_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)])
+    };
+    let read_time = |rec: &[u8], offset: usize| -> i64 {
+        let size = std::mem::size_of::<libc::time_t>();
+        let b = field(rec, offset, size);
+        let mut buf = [0u8; 8];
+        buf[..b.len()].copy_from_slice(b);
+        if size == 4 {
+            i64::from(i32::from_le_bytes(buf[..4].try_into().unwrap_or_default()))
+        } else {
+            i64::from_le_bytes(buf)
         }
-        libc::endutxent();
+    };
+    for rec in content.chunks(record) {
+        if rec.len() < record {
+            break;
+        }
+        if read_i16(rec, std::mem::offset_of!(libc::utmpx, ut_type)) != libc::USER_PROCESS {
+            continue;
+        }
+        let tv_off = std::mem::offset_of!(libc::utmpx, ut_tv);
+        let tv_sec = read_time(rec, tv_off + std::mem::offset_of!(libc::timeval, tv_sec));
+        let tv_usec = read_time(rec, tv_off + std::mem::offset_of!(libc::timeval, tv_usec));
+        let name = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_user), 32));
+        let host = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_host), 256));
+        let line = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_line), 32));
+        let addr_off = std::mem::offset_of!(libc::utmpx, ut_addr_v6);
+        let mut addr_v6 = [0i32; 4];
+        let (words, _remainder) = field(rec, addr_off, 16).as_chunks::<4>();
+        for (slot, word) in addr_v6.iter_mut().zip(words.iter()) {
+            *slot = i32::from_le_bytes(*word);
+        }
+        let login_time_ms = (tv_sec.max(0) as u64) * 1000 + (tv_usec.max(0) as u64) / 1000;
+        if let Some(user) = users.iter_mut().find(|user| user.name == name) {
+            if login_time_ms > user.login_time_ms {
+                user.host = host;
+                user.session_name = line;
+                fill_utmp_ip(user, &addr_v6);
+                user.login_time_ms = login_time_ms;
+            }
+        } else {
+            let mut user = User { name, host, session_name: line, client_ip: String::new(), login_time_ms };
+            fill_utmp_ip(&mut user, &addr_v6);
+            users.push(user);
+        }
     }
     users
 }
 
-/// Android/bionic and the BSDs have no compatible utmpx API (no `ut_user` /
-/// `ut_addr_v6`), so there are no sessions to enumerate here. The
-/// /run/systemd fallback is Linux-specific too, so those targets print
-/// nothing for this module.
+/// Android/bionic and the BSDs have no compatible utmp file layout here,
+/// so there are no sessions to enumerate. The /run/systemd fallback is
+/// Linux-specific too, so those targets print nothing for this module.
 #[cfg(not(target_os = "linux"))]
 fn detect_by_utmp() -> Vec<User> {
     Vec::new()
@@ -87,16 +110,20 @@ fn detect_by_utmp() -> Vec<User> {
 /// when the first byte is set. The string forms match inet_ntop (Rust's
 /// Ipv6Addr Display is the RFC 5952 compressed form).
 #[cfg(target_os = "linux")]
-fn fill_utmp_ip(user: &mut User, entry: &libc::utmpx) {
+fn fill_utmp_ip(user: &mut User, addr_v6: &[i32; 4]) {
     // ut_addr_v6 is an int32[4] that inet_ntop reads as raw bytes: the IPv4
     // address is the little-endian byte image of the first int32.
-    let addr_bytes = entry.ut_addr_v6[0].to_le_bytes();
-    let is_ipv6 = entry.ut_addr_v6[1..4].iter().any(|&b| b != 0);
+    let addr_bytes = addr_v6[0].to_le_bytes();
+    let is_ipv6 = addr_v6[1..4].iter().any(|&b| b != 0);
     if is_ipv6 {
         let mut octets = [0u8; 16];
         octets[..4].copy_from_slice(&addr_bytes);
+        // Remaining words keep their in-memory (little-endian) image too.
+        for (i, word) in addr_v6.iter().enumerate().skip(1) {
+            octets[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
         user.client_ip = Ipv6Addr::from(octets).to_string();
-    } else if entry.ut_addr_v6[0] != 0 {
+    } else if addr_v6[0] != 0 {
         let [a, b, c, d] = addr_bytes;
         user.client_ip = Ipv4Addr::new(a, b, c, d).to_string();
     }
