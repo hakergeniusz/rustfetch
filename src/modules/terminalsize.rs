@@ -24,21 +24,17 @@ thread_local! {
 
 /// ffDetectTerminalSize: returns (columns, rows, width, height).
 fn detect(fast_only: bool) -> Option<(u16, u16, u16, u16)> {
-    let mut ws = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
     // upstream keeps one ttyfd: stdout while it is a tty, else /dev/tty.
-    let mut ttyfd = libc::STDOUT_FILENO;
-    unsafe {
-        if libc::isatty(ttyfd) != 1 {
-            ttyfd = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+    let mut ws = if std::io::stdout().is_terminal() {
+        rustix::termios::tcgetwinsize(std::io::stdout())
+            .unwrap_or(rustix::termios::Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 })
+    } else {
+        match std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+            Ok(tty) => rustix::termios::tcgetwinsize(&tty)
+                .unwrap_or(rustix::termios::Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 }),
+            Err(_) => rustix::termios::Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 },
         }
-        // SAFETY: `ws` is a plain POD struct and ioctl only writes into it.
-        libc::ioctl(ttyfd, libc::TIOCGWINSZ, &mut ws);
-    }
+    };
 
     if !fast_only {
         if (ws.ws_row == 0 || ws.ws_col == 0)

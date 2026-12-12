@@ -22,22 +22,8 @@ fn max_leaf() -> Option<u32> {
     Some(result.eax)
 }
 
-/// XCR0 via XGETBV; only called when OSXSAVE is set, so it never faults.
-#[cfg(target_arch = "x86_64")]
-fn xgetbv() -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        std::arch::asm!(
-            "xgetbv",
-            out("rax") low,
-            out("rdx") high,
-            in("rcx") 0,
-            options(nomem, nostack)
-        );
-    }
-    ((high as u64) << 32) | low as u64
-}
+/// OS-level AVX/AVX-512 support: std's feature detection performs the
+/// CPUID + XGETBV (XCR0) checks itself, so no inline asm is needed here.
 
 /// ffCPUDetectByCpuid: base/max frequencies from leaf 0x16 and the
 /// x86-64 microarchitecture level from leaves 1 and 7. Note the upstream
@@ -80,14 +66,11 @@ pub fn detect_by_cpuid(cpu: &mut CpuResult) {
     let avx512bw = (ebx7 >> 30) & 1 != 0;
     let avx512dq = (ebx7 >> 17) & 1 != 0;
 
-    let mut avx_os = false;
-    let mut avx512_os = false;
-    if osxsave {
-        let xcr0 = xgetbv();
-        // AVX needs XCR0[1:2], AVX512 needs XCR0 bits 1,2,5,6,7.
-        avx_os = (xcr0 & 0x6) == 0x6;
-        avx512_os = (xcr0 & 0xE6) == 0xE6;
-    }
+    // std's detection folds in the XCR0 checks the asm version performed:
+    // AVX needs OSXSAVE + XCR0[1:2], AVX512 needs XCR0 bits 1,2,5,6,7.
+    let _ = osxsave;
+    let avx_os = std::arch::is_x86_feature_detected!("avx");
+    let avx512_os = std::arch::is_x86_feature_detected!("avx512f");
 
     cpu.march = Some("unknown");
     if avx512f && avx512bw && avx512dq && avx512_os {

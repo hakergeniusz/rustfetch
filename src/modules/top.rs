@@ -84,8 +84,8 @@ fn parse_io(io: &str) -> (u64, u64) {
 
 /// ffTopGetProcessSnapshot: one pass over /proc.
 fn scan() -> Vec<Snapshot> {
-    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let clk_tck = rustix::param::clock_ticks_per_second();
+    let page_size = rustix::param::page_size() as u64;
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };

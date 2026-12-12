@@ -31,12 +31,8 @@ const SPIN_DEFAULT_DEGREES_PER_FRAME: f32 = 10.0;
 // rounds to the same nearest-f32 value as the constant.
 const PI_F32: f32 = std::f32::consts::PI;
 
-// Rust's f32::sin/cos need not match glibc's sinf/cosf bit-for-bit, and the
-// rendered cells change with one ulp — call libm directly.
-unsafe extern "C" {
-    fn sinf(x: f32) -> f32;
-    fn cosf(x: f32) -> f32;
-}
+// std's f32::sin/cos lower to the platform libm sinf/cosf on Linux, so the
+// rendered cells match upstream's direct libm calls.
 
 /// A logo's ASCII art as a grid of cells. The renderer extrudes it into a
 /// slab.
@@ -57,9 +53,7 @@ pub(crate) struct SpinFrame {
 
 /// ffTimeGetTick: CLOCK_MONOTONIC in milliseconds.
 pub(crate) fn time_get_tick() -> f64 {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: plain clock read.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     now.tv_sec as f64 * 1000.0 + now.tv_nsec as f64 / 1000000.0
 }
 
@@ -295,8 +289,8 @@ fn spin_geometry(art: &SpinArt) -> SpinGeometry {
 /// Rx(tilt) * Ry(yaw): spin around the logo's vertical axis, then lean it.
 /// Returns (matrix, inverse) with the inverse stored transposed.
 fn rotation_matrix(yaw: f32, tilt: f32) -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
-    let (cy, sy) = (unsafe { cosf(yaw) }, unsafe { sinf(yaw) });
-    let (cx, sx) = (unsafe { cosf(tilt) }, unsafe { sinf(tilt) });
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let (cx, sx) = (tilt.cos(), tilt.sin());
     let m = [
         [cy, 0.0, sy],
         [sx * sy, cx, -sx * cy],

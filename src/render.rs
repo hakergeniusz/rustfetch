@@ -7,6 +7,7 @@
 //! like fastfetch.c's run() loop.
 
 use std::io::{BufWriter, Write};
+use std::os::fd::AsFd as _;
 
 use crate::json::{self, Json, JsonOutcome};
 use crate::logo::{Position, Segment, SegmentColor};
@@ -471,9 +472,7 @@ pub fn print(
                     dump.extend_from_slice(prefix);
                     dump.extend_from_slice(content);
                     dump.extend_from_slice(suffix);
-                    unsafe {
-                        libc::write(libc::STDOUT_FILENO, dump.as_ptr().cast(), dump.len());
-                    }
+                    let _ = rustix::io::write(std::io::stdout().as_fd(), &dump);
                     logo_width = *width;
                     logo_height = *height;
                 },
@@ -486,9 +485,7 @@ pub fn print(
                     dump.extend(std::iter::repeat_n(b'\n', opts.padding_top as usize));
                     dump.extend(std::iter::repeat_n(b' ', opts.padding_left as usize));
                     dump.extend_from_slice(content);
-                    unsafe {
-                        libc::write(libc::STDOUT_FILENO, dump.as_ptr().cast(), dump.len());
-                    }
+                    let _ = rustix::io::write(std::io::stdout().as_fd(), &dump);
                     for _ in 0..opts.padding_right {
                         let _ = writeln!(out);
                     }
@@ -515,9 +512,7 @@ pub fn print(
                     // query below writes to /dev/tty.
                     let mut with_start = ff_start.clone();
                     with_start.extend_from_slice(&dump);
-                    unsafe {
-                        libc::write(libc::STDOUT_FILENO, with_start.as_ptr().cast(), with_start.len());
-                    }
+                    let _ = rustix::io::write(std::io::stdout().as_fd(), &with_start);
                     // The cursor query learns where the dump ended: X (raised
                     // to width+paddingLeft, both unparsed) gives the key
                     // column, Y the logo height. On failure both stay at
@@ -653,9 +648,7 @@ pub fn print(
                     // paddingBottom newlines close the dump, in the same
                     // buffer.
                     dump.extend(std::iter::repeat_n(b'\n', opts.padding_bottom as usize));
-                    unsafe {
-                        libc::write(libc::STDOUT_FILENO, dump.as_ptr().cast(), dump.len());
-                    }
+                    let _ = rustix::io::write(std::io::stdout().as_fd(), &dump);
                 }
                 logo_lines.clear();
                 let mut keys_height;

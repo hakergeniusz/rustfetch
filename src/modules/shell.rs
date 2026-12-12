@@ -42,6 +42,14 @@ impl Default for ShellResult {
     }
 }
 
+/// Our parent pid from /proc/self/stat (field 4; comm is parenthesized and
+/// may itself contain spaces or parens, so split after the last ')').
+fn parent_pid() -> Option<u32> {
+    let stat = util::read_file("/proc/self/stat")?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// fastfetch's setShellInfoDetails.
 fn set_details(process_name: &str, exe_name: &str) -> String {
     match process_name {
@@ -59,7 +67,7 @@ pub fn detect_full() -> &'static ShellResult {
     CACHE.get_or_init(|| {
         let mut result = ShellResult::default();
 
-        let mut pid = unsafe { libc::getppid() } as u32;
+        let mut pid = parent_pid().unwrap_or(0);
         // fastfetch's FFTS_IGNORE_PARENT test hook.
         if std::env::var("FFTS_IGNORE_PARENT").as_deref() == Ok("1")
             && let Some((_, parent, _)) = terminal::process_basic_info_full(pid)

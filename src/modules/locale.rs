@@ -34,13 +34,26 @@ fn detect() -> Result<String, &'static str> {
             return Ok(value);
         }
     }
-    // SAFETY: setlocale with a null locale only queries the current one.
-    let current = unsafe { libc::setlocale(libc::LC_TIME, std::ptr::null()) };
-    if !current.is_null() {
-        // SAFETY: the returned string lives in the C locale data.
-        let value = unsafe { std::ffi::CStr::from_ptr(current) }.to_string_lossy();
-        if !value.is_empty() {
-            return Ok(value.into_owned());
+    if let Ok(value) = std::env::var("LC_TIME")
+        && !value.is_empty()
+    {
+        return Ok(value);
+    }
+    // System-wide defaults (systemd locale.conf, Debian /etc/default/locale)
+    // replace the setlocale(LC_TIME, nullptr) query; glibc itself never
+    // reads these files, PAM/systemd do, which is where the value in a
+    // normal login session comes from.
+    for path in ["/etc/locale.conf", "/etc/default/locale"] {
+        if let Some(content) = crate::util::read_file(path) {
+            for key in ["LC_TIME", "LANG", "LC_ALL"] {
+                if let Some((_, value)) = crate::util::parse_kv(&content)
+                    .into_iter()
+                    .find(|(k, _)| *k == key)
+                    && !value.is_empty()
+                {
+                    return Ok(value.to_string());
+                }
+            }
         }
     }
     Err("Failed to detect locale")
