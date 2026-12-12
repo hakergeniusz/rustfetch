@@ -1,4 +1,4 @@
-//! `localip` module: interface addresses via getifaddrs(3), no spawning.
+//! `localip` module: interface addresses via rtnetlink dumps, no spawning.
 //! Ported from detection/localip/localip_linux.c with the showType bit
 //! gating of modules/localip/localip.c: IPv4 with prefix length and
 //! default-route-only are the defaults; MAC/MTU/speed/flags/loop/IPv6/allIps
@@ -12,16 +12,6 @@ use crate::{
     json::{Json, JsonOutcome},
     modules::Row,
 };
-
-/// Call `ioctl(2)` with a request cast to the type the target expects.
-///
-/// glibc declares the request as `c_ulong`, while bionic (Android) declares it
-/// as `c_int`; `as _` lets the compiler pick the right type on each target.
-#[inline]
-unsafe fn portable_ioctl<T>(fd: libc::c_int, request: libc::c_ulong, arg: *mut T) -> libc::c_int {
-    // SAFETY: the caller guarantees `fd` and `arg` are valid for `request`.
-    unsafe { libc::ioctl(fd, request as _, arg) }
-}
 
 /// FFLocalIpType bits.
 mod show {
@@ -242,47 +232,11 @@ fn get_ipv6_type(addr: &[u8; 16]) -> u8 {
     kind
 }
 
-/// Number of leading one-bits in the netmask sockaddr (0 when unusable).
-fn prefix_bits(netmask: *const libc::sockaddr, max: u8) -> u8 {
-    if netmask.is_null() {
-        return 0;
-    }
-    // SAFETY: reading the sa_family plus the address bytes of a netmask
-    // sockaddr is valid for AF_INET/AF_INET6 entries from getifaddrs.
-    match unsafe { (*netmask).sa_family as i32 } {
-        libc::AF_INET => {
-            let sin = unsafe { &*(netmask as *const libc::sockaddr_in) };
-            let bytes = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
-            u8::try_from(bytes.iter().map(|b| b.count_ones()).sum::<u32>()).unwrap_or(max)
-        },
-        libc::AF_INET6 => {
-            let sin6 = unsafe { &*(netmask as *const libc::sockaddr_in6) };
-            let ones: u32 = sin6.sin6_addr.s6_addr.iter().map(|b| b.count_ones()).sum();
-            u8::try_from(ones).unwrap_or(max)
-        },
-        _ => 0,
-    }
-}
-
 /// appendIpv4: "addr" or "addr/prefix", comma-joined for multiple entries.
-fn append_ipv4(
-    show_type: u16,
-    buffer: &mut String,
-    addr: *const libc::sockaddr,
-    netmask: *const libc::sockaddr,
-) {
-    if addr.is_null() {
-        return;
-    }
-    // SAFETY: ifa_addr is an AF_INET sockaddr for this entry.
-    let sin = unsafe { &*(addr as *const libc::sockaddr_in) };
-    let octets = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
+fn append_ipv4(show_type: u16, buffer: &mut String, octets: &[u8; 4], prefix: u8) {
     let mut text = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]).to_string();
-    if show_type & show::PREFIX_LEN != 0 {
-        let prefix = prefix_bits(netmask, 32);
-        if prefix != 0 {
-            text.push_str(&format!("/{prefix}"));
-        }
+    if show_type & show::PREFIX_LEN != 0 && prefix != 0 {
+        text.push_str(&format!("/{prefix}"));
     }
     if !buffer.is_empty() {
         buffer.push(',');
@@ -291,36 +245,15 @@ fn append_ipv4(
 }
 
 /// appendIpv6: compressed inet_ntop form, optional /prefix.
-fn append_ipv6(
-    show_type: u16,
-    buffer: &mut String,
-    addr: *const libc::sockaddr,
-    netmask: *const libc::sockaddr,
-) {
-    if addr.is_null() {
-        return;
-    }
-    // SAFETY: ifa_addr is an AF_INET6 sockaddr for this entry.
-    let sin6 = unsafe { &*(addr as *const libc::sockaddr_in6) };
-    let mut text = Ipv6Addr::from(sin6.sin6_addr.s6_addr).to_string();
-    if show_type & show::PREFIX_LEN != 0 {
-        let prefix = prefix_bits(netmask, 128);
-        if prefix != 0 {
-            text.push_str(&format!("/{prefix}"));
-        }
+fn append_ipv6(show_type: u16, buffer: &mut String, addr: &[u8; 16], prefix: u8) {
+    let mut text = Ipv6Addr::from(*addr).to_string();
+    if show_type & show::PREFIX_LEN != 0 && prefix != 0 {
+        text.push_str(&format!("/{prefix}"));
     }
     if !buffer.is_empty() {
         buffer.push(',');
     }
     buffer.push_str(&text);
-}
-
-/// The ifa_name field as an owned string.
-fn ifa_name_of(entry: &libc::ifaddrs) -> String {
-    // SAFETY: ifa_name points into the getifaddrs list's NUL-terminated name.
-    unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// The NI flag names in upstream's table order, matching IFF_* values.
@@ -373,98 +306,147 @@ fn fill_ni_flags(flag: u32) -> String {
 }
 
 /// ffDetectLocalIps with the showType gating of the C port.
+///Enumeration runs over rtnetlink dumps (GETLINK for identity/MAC/flags,
+/// GETADDR per family for addresses), replacing getifaddrs; MTU and speed
+/// come from sysfs, replacing the SIOCGIFMTU/ethtool ioctls.
 fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> {
     let show = options.show_type;
     let route_v4 = if show & show::IPV4 != 0 { default_route_iface_v4().unwrap_or_default() } else { String::new() };
     let route_v6 = if show & show::IPV6 != 0 { default_route_iface_v6().unwrap_or_default() } else { String::new() };
 
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list we own and freeifaddrs frees it.
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
         return Err("getifaddrs(&ifAddrStruct) failed");
     }
+    #[allow(unreachable_code)]
+    let (adapters, results) = detect_linux_netlink(options, show, &route_v4, &route_v6)?;
+    let _ = adapters;
+    Ok(results)
+}
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn detect_linux_netlink(
+    options: &LocalIpOptions,
+    show: u16,
+    route_v4: &str,
+    route_v6: &str,
+) -> Result<(Vec<()>, Vec<LocalIpResult>), &'static str> {
     struct Adapter {
-        /// The first (or AF_PACKET) ifaddrs entry: name, flags and MAC source.
-        mac: libc::ifaddrs,
-        ipv4: Vec<*mut libc::ifaddrs>,
-        ipv6: Vec<*mut libc::ifaddrs>,
+        name: String,
+        flags: u32,
+        /// First six bytes of IFLA_ADDRESS, zero-padded: tun and other
+        /// address-less links print 00:00:00:00:00:00, like upstream's
+        /// sockaddr_ll reinterpretation of a non-packet entry.
+        mac: [u8; 6],
+        ipv4: Vec<([u8; 4], u8)>,
+        ipv6: Vec<([u8; 16], u8)>,
     }
 
+    // RTM_GETLINK(18) dump; ifinfomsg request payload is all zeros
+    // (family AF_UNSPEC, index 0 = all interfaces).
+    let links = crate::netlink::dump(None, 18, &[0u8; 16])
+        .ok_or("getifaddrs(&ifAddrStruct) failed")?;
     let mut adapters: Vec<Adapter> = Vec::new();
-    let mut cursor = ifap;
-    while !cursor.is_null() {
-        // SAFETY: cursor walks the list returned by getifaddrs until null.
-        let node = cursor;
-        let ifa: libc::ifaddrs = unsafe { *node };
-        cursor = ifa.ifa_next;
-
-        if ifa.ifa_addr.is_null() {
+    let mut index_of: Vec<(u32, usize)> = Vec::new();
+    for msg in &links {
+        if msg.msg_type != 16 {
+            continue; // RTM_NEWLINK
+        }
+        let p = &msg.payload;
+        if p.len() < 16 {
             continue;
         }
-        if ifa.ifa_flags & libc::IFF_RUNNING as u32 == 0 {
+        let index = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let flags = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+        let mut name = String::new();
+        let mut mac = [0u8; 6];
+        for (kind, value) in crate::netlink::attrs(p, 16) {
+            match kind {
+                3 => name = String::from_utf8_lossy(value).trim_end_matches('\0').to_string(), // IFLA_IFNAME
+                1 => mac[..value.len().min(6)].copy_from_slice(&value[..value.len().min(6)]),  // IFLA_ADDRESS
+                _ => {},
+            }
+        }
+        if name.is_empty() {
             continue;
         }
-        if ifa.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 && show & show::LOOP == 0 {
+        // IFF_RUNNING(0x40) gate, like the per-entry getifaddrs filter.
+        if flags & 0x40 == 0 {
             continue;
         }
-        if !options.name_prefix.is_empty() && !ifa_name_of(&ifa).starts_with(&options.name_prefix) {
+        // IFF_LOOPBACK(0x8) gate.
+        if flags & 0x8 != 0 && show & show::LOOP == 0 {
             continue;
         }
-        // SAFETY: ifa_addr is a valid sockaddr of the family it reports.
-        let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
-        if show & show::MAC == 0 && family != libc::AF_INET && family != libc::AF_INET6 {
+        if !options.name_prefix.is_empty() && !name.starts_with(&options.name_prefix) {
             continue;
         }
         if show & show::DEFAULT_ROUTE_ONLY != 0 {
-            let name = ifa_name_of(&ifa);
             let is_v4_default = show & show::IPV4 != 0 && route_v4 == name;
             let is_v6_default = show & show::IPV6 != 0 && route_v6 == name;
             if !is_v4_default && !is_v6_default {
                 continue;
             }
         }
+        index_of.push((index, adapters.len()));
+        adapters.push(Adapter { name, flags, mac, ipv4: Vec::new(), ipv6: Vec::new() });
+    }
 
-        let name = ifa_name_of(&ifa);
-        let adapter = match adapters
-            .iter_mut()
-            .find(|a| ifa_name_of(&a.mac) == name)
-        {
-            Some(adapter) => adapter,
-            None => {
-                adapters.push(Adapter {
-                    // SAFETY: ifa copies the entry's fields; ifa_name stays a
-                    // pointer into the list freed after detection.
-                    // Shallow-copy the whole libc entry: BSD ifaddrs has no
-                    // `ifa_ifu` union field (it uses `ifa_dstaddr`). Only
-                    // name/flags/addr are read from this copy, and ifa_next
-                    // is cleared so it is never walked as a list.
-                    mac: {
-                        let mut copy = ifa;
-                        copy.ifa_next = std::ptr::null_mut();
-                        copy
-                    },
-                    ipv4: Vec::new(),
-                    ipv6: Vec::new(),
-                });
-                let pushed = adapters.len() - 1;
-                &mut adapters[pushed]
-            },
+    // RTM_GETADDR(22) dumps per family; replies are RTM_NEWADDR(20) with
+    // an 8-byte ifaddrmsg header (family, prefixlen, flags, scope, index).
+    for family in [2u8, 10u8] {
+        if family == 2 && show & show::IPV4 == 0 {
+            continue;
+        }
+        if family == 10 && show & show::IPV6 == 0 {
+            continue;
+        }
+        let request = [family, 0, 0, 0, 0, 0, 0, 0];
+        let Some(messages) = crate::netlink::dump(None, 22, &request) else {
+            continue;
         };
-
-        match family {
-            // The node pointer stays valid until freeifaddrs below.
-            libc::AF_INET if show & show::IPV4 != 0 => adapter.ipv4.push(node),
-            libc::AF_INET6 if show & show::IPV6 != 0 => adapter.ipv6.push(node),
-            // MAC addresses come from AF_PACKET's sockaddr_ll on Linux only.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            libc::AF_PACKET => adapter.mac = ifa,
-            _ => {},
+        for msg in &messages {
+            if msg.msg_type != 20 {
+                continue;
+            }
+            let p = &msg.payload;
+            if p.len() < 8 {
+                continue;
+            }
+            let prefix = p[1];
+            let index = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+            let Some(slot) = index_of.iter().find(|(i, _)| *i == index).map(|(_, slot)| *slot) else {
+                continue;
+            };
+            let adapter = &mut adapters[slot];
+            if family == 2 {
+                let mut addr: Option<[u8; 4]> = None;
+                let mut local: Option<[u8; 4]> = None;
+                for (kind, value) in crate::netlink::attrs(p, 8) {
+                    if value.len() < 4 {
+                        continue;
+                    }
+                    match kind {
+                        1 => addr = Some([value[0], value[1], value[2], value[3]]),
+                        2 => local = Some([value[0], value[1], value[2], value[3]]),
+                        _ => {},
+                    }
+                }
+                if let Some(bytes) = local.or(addr) {
+                    adapter.ipv4.push((bytes, prefix));
+                }
+            } else {
+                for (kind, value) in crate::netlink::attrs(p, 8) {
+                    if kind == 1 && value.len() >= 16 {
+                        let mut bytes = [0u8; 16];
+                        bytes.copy_from_slice(&value[..16]);
+                        adapter.ipv6.push((bytes, prefix));
+                    }
+                }
+            }
         }
     }
 
-    // SAFETY: the adapters hold raw entries into the list; both are freed
-    // together below.
     let mut results: Vec<LocalIpResult> = Vec::new();
     for adapter in &adapters {
         if adapter.ipv4.is_empty() && adapter.ipv6.is_empty() && show & show::MAC == 0 {
@@ -472,7 +454,7 @@ fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> 
         }
 
         let mut item = LocalIpResult {
-            name: ifa_name_of(&adapter.mac),
+            name: adapter.name.clone(),
             ipv4: String::new(),
             ipv6: String::new(),
             mac: String::new(),
@@ -483,11 +465,11 @@ fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> 
         };
 
         if show & show::FLAGS != 0 {
-            item.flags = fill_ni_flags(adapter.mac.ifa_flags);
+            item.flags = fill_ni_flags(adapter.flags);
         }
 
         if show & show::IPV4 != 0 {
-            let is_default_route = route_v4 == ifa_name_of(&adapter.mac);
+            let is_default_route = route_v4 == adapter.name;
             if is_default_route {
                 item.default_route |= show::IPV4;
             }
@@ -495,46 +477,33 @@ fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> 
             // remaining sections (v6, MAC) still run, like upstream's goto.
             if !(show & show::DEFAULT_ROUTE_ONLY != 0 && !is_default_route) {
                 if show & show::ALL_IPS != 0 {
-                    for entry in &adapter.ipv4 {
-                        // SAFETY: entries point into the getifaddrs list.
-                        let ifa = unsafe { **entry };
-                        append_ipv4(show, &mut item.ipv4, ifa.ifa_addr, ifa.ifa_netmask);
+                    for (addr, prefix) in &adapter.ipv4 {
+                        append_ipv4(show, &mut item.ipv4, addr, *prefix);
                     }
-                } else if let Some(first) = adapter.ipv4.first() {
+                } else if let Some((addr, prefix)) = adapter.ipv4.first() {
                     // Upstream prefers the route's source address;
                     // /proc/net/route has none, so the first address wins.
-                    let ifa = unsafe { **first };
-                    append_ipv4(show, &mut item.ipv4, ifa.ifa_addr, ifa.ifa_netmask);
+                    append_ipv4(show, &mut item.ipv4, addr, *prefix);
                 }
             }
         }
 
         if show & show::IPV6 != 0 {
-            let is_default_route = route_v6 == ifa_name_of(&adapter.mac);
+            let is_default_route = route_v6 == adapter.name;
             if is_default_route {
                 item.default_route |= show::IPV6;
             }
             let collect_v6 = show & show::DEFAULT_ROUTE_ONLY == 0 || is_default_route;
             if collect_v6 && options.ipv6_type == v6::AUTO {
                 if show & show::ALL_IPS != 0 {
-                    for entry in &adapter.ipv6 {
-                        let ifa = unsafe { **entry };
-                        append_ipv6(show, &mut item.ipv6, ifa.ifa_addr, ifa.ifa_netmask);
+                    for (addr, prefix) in &adapter.ipv6 {
+                        append_ipv6(show, &mut item.ipv6, addr, *prefix);
                     }
                 } else {
                     // AUTO: preferred (not tracked on Linux), else the first
                     // global-unicast non-secondary, else the first unique-local
                     // non-secondary, else the first address.
-                    let types: Vec<u8> = adapter
-                        .ipv6
-                        .iter()
-                        .map(|entry| {
-                            let ifa = unsafe { **entry };
-                            // SAFETY: ifa_addr is an AF_INET6 sockaddr here.
-                            let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                            get_ipv6_type(&sin6.sin6_addr.s6_addr)
-                        })
-                        .collect();
+                    let types: Vec<u8> = adapter.ipv6.iter().map(|(addr, _)| get_ipv6_type(addr)).collect();
                     let mut selected = None;
                     for (index, kind) in types.iter().enumerate() {
                         if kind & v6::SECONDARY == 0 && kind & v6::GUA != 0 {
@@ -549,20 +518,18 @@ fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> 
                         selected = Some(0);
                     }
                     if let Some(index) = selected {
-                        let ifa = unsafe { *adapter.ipv6[index] };
-                        append_ipv6(show, &mut item.ipv6, ifa.ifa_addr, ifa.ifa_netmask);
+                        let (addr, prefix) = adapter.ipv6[index];
+                        append_ipv6(show, &mut item.ipv6, &addr, prefix);
                     }
                 }
             } else if collect_v6 {
-                for entry in &adapter.ipv6 {
-                    let ifa = unsafe { **entry };
-                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                    let kind = get_ipv6_type(&sin6.sin6_addr.s6_addr);
+                for (addr, prefix) in &adapter.ipv6 {
+                    let kind = get_ipv6_type(addr);
                     if kind & options.ipv6_type == 0 {
                         continue;
                     }
                     if show & show::ALL_IPS != 0 || kind & v6::SECONDARY == 0 {
-                        append_ipv6(show, &mut item.ipv6, ifa.ifa_addr, ifa.ifa_netmask);
+                        append_ipv6(show, &mut item.ipv6, addr, *prefix);
                         if show & show::ALL_IPS == 0 {
                             break;
                         }
@@ -571,105 +538,32 @@ fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> 
             }
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if show & show::MAC != 0 && !adapter.mac.ifa_addr.is_null() {
-            // SAFETY: upstream reinterprets the entry's ifa_addr as a
-            // sockaddr_ll without checking the family, so an AF_INET entry's
-            // zero padding prints as 00:00:00:00:00:00 (tun devices).
-            let sll = unsafe { &*(adapter.mac.ifa_addr as *const libc::sockaddr_ll) };
-            item.mac = format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                sll.sll_addr[0],
-                sll.sll_addr[1],
-                sll.sll_addr[2],
-                sll.sll_addr[3],
-                sll.sll_addr[4],
-                sll.sll_addr[5]
-            );
+        if show & show::MAC != 0 {
+            let m = &adapter.mac;
+            item.mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
         }
 
         results.push(item);
     }
 
-    // MTU and speed via the same socket ioctls upstream uses.
+    // MTU and speed from sysfs (the ethtool ioctl reads the same values).
     if show & (show::MTU | show::SPEED) != 0 {
-        // SAFETY: socket() returns an fd or -1; close() owns it.
-        let sockfd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        if sockfd > 0 {
-            for iface in &mut results {
-                let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-                let bytes = iface.name.as_bytes();
-                if bytes.len() < ifr.ifr_name.len() {
-                    // SAFETY: ifr_name is IFNAMSIZ bytes of writable storage.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            ifr.ifr_name.as_mut_ptr().cast(),
-                            bytes.len(),
-                        );
-                    }
-                }
-
-                #[repr(C)]
-                struct EthtoolCmd {
-                    cmd: u32,
-                    supported: u32,
-                    advertising: u32,
-                    speed: u16,
-                    duplex: u8,
-                    port: u8,
-                    phy_address: u8,
-                    transceiver: u8,
-                    autoneg: u8,
-                    mdio_support: u8,
-                    maxtxpkt: u32,
-                    maxrxpkt: u32,
-                    speed_hi: u16,
-                    lp_advertising: u32,
-                }
-                const ETHTOOL_GSET: u32 = 0x00000001;
-                const SIOCETHTOOL: u64 = 0x8946;
-
-                // SIOCGIFMTU and ifr_ifru.ifru_mtu are Linux-only libc items.
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                if show & show::MTU != 0 {
-                    // SAFETY: ifreq ioctl with an owned buffer.
-                    if unsafe { portable_ioctl(sockfd, libc::SIOCGIFMTU, &mut ifr as *mut _) } == 0 {
-                        iface.mtu = unsafe { ifr.ifr_ifru.ifru_mtu };
-                    }
-                }
-                if show & show::SPEED != 0 {
-                    let mut edata = EthtoolCmd {
-                        cmd: ETHTOOL_GSET,
-                        supported: 0,
-                        advertising: 0,
-                        speed: 0,
-                        duplex: 0,
-                        port: 0,
-                        phy_address: 0,
-                        transceiver: 0,
-                        autoneg: 0,
-                        mdio_support: 0,
-                        maxtxpkt: 0,
-                        maxrxpkt: 0,
-                        speed_hi: 0,
-                        lp_advertising: 0,
-                    };
-                    ifr.ifr_ifru.ifru_data = (&mut edata as *mut EthtoolCmd).cast();
-                    // SAFETY: SIOCETHTOOL fills the ethtool_cmd buffer.
-                    if unsafe { portable_ioctl(sockfd, SIOCETHTOOL as libc::c_ulong, &mut ifr as *mut _) } == 0 {
-                        iface.speed = ((edata.speed_hi as i32) << 16) | edata.speed as i32;
-                    }
-                }
+        for iface in &mut results {
+            let dir = std::path::Path::new("/sys/class/net").join(&iface.name);
+            if show & show::MTU != 0
+                && let Some(mtu) = crate::util::read_trimmed_in(&dir, "mtu").and_then(|v| v.parse().ok())
+            {
+                iface.mtu = mtu;
             }
-            // SAFETY: the socket opened above.
-            unsafe { libc::close(sockfd) };
+            if show & show::SPEED != 0
+                && let Some(speed) = crate::util::read_trimmed_in(&dir, "speed").and_then(|v| v.parse().ok())
+            {
+                iface.speed = speed;
+            }
         }
     }
 
-    // SAFETY: frees the list obtained by getifaddrs above.
-    unsafe { libc::freeifaddrs(ifap) };
-    Ok(results)
+    Ok((Vec::new(), results))
 }
 
 /// appendSpeed: Tbps/Gbps through ffStrbufAppendDouble with the

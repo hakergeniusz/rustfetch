@@ -44,7 +44,7 @@ static ROUTE_CACHE: Mutex<Option<Option<String>>> = Mutex::new(None);
 fn default_route_ifname() -> Option<String> {
     let mut route = ROUTE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if route.is_none() {
-        *route = Some(unsafe { default_route_ifname_impl() });
+        *route = Some(default_route_ifname_impl());
     }
     route.clone().flatten()
 }
@@ -57,287 +57,95 @@ pub(crate) fn invalidate_route_cache() {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn default_route_ifname_impl() -> Option<String> {
-    use libc::{RT_SCOPE_HOST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTN_LOCAL};
+fn default_route_ifname_impl() -> Option<String> {
+    // rtmsg: family AF_INET, dst_len 0, scope RT_SCOPE_UNIVERSE(0), type
+    // RTN_UNSPEC(0), flags 0; then rtattr RTA_TABLE(15) = RT_TABLE_MAIN(254).
+    let mut payload = vec![2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    payload.extend_from_slice(&8u16.to_le_bytes());
+    payload.extend_from_slice(&15u16.to_le_bytes());
+    payload.extend_from_slice(&254u32.to_le_bytes());
+    // RTM_GETROUTE(26) dump; replies are RTM_NEWROUTE(24).
+    let messages = crate::netlink::dump(None, 26, &payload)?;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct RtMsg {
-        rtm_family: u8,
-        rtm_dst_len: u8,
-        rtm_src_len: u8,
-        rtm_tos: u8,
-        rtm_table: u8,
-        rtm_protocol: u8,
-        rtm_scope: u8,
-        rtm_type: u8,
-        rtm_flags: libc::c_uint,
-    }
-
-    let sock_fd = unsafe {
-        libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE)
-    };
-    if sock_fd < 0 {
-        return None;
-    }
-
-    let mut bind_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    bind_addr.nl_family = libc::AF_NETLINK as u16;
-    if unsafe {
-        libc::bind(
-            sock_fd,
-            (&bind_addr as *const libc::sockaddr_nl).cast(),
-            std::mem::size_of::<libc::sockaddr_nl>() as u32,
-        )
-    } < 0
-    {
-        unsafe { libc::close(sock_fd) };
-        return None;
-    }
-
-    let mut port_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    let mut port_len = std::mem::size_of::<libc::sockaddr_nl>() as u32;
-    let pid = if unsafe {
-        libc::getsockname(sock_fd, (&mut port_addr as *mut libc::sockaddr_nl).cast(), &mut port_len)
-    } < 0
-    {
-        unsafe { libc::close(sock_fd) };
-        return None;
-    } else {
-        port_addr.nl_pid
-    };
-
-    // nlmsghdr + rtmsg + rtattr(RTA_TABLE) + u32 table, packed.
-    #[repr(C, packed)]
-    struct Request {
-        // Only sent over the netlink socket; Rust never reads the fields.
-        #[allow(dead_code)]
-        nlh: libc::nlmsghdr,
-        rtm: RtMsg,
-        rta: libc::rtattr,
-        table: u32,
-    }
-    let req = Request {
-        nlh: libc::nlmsghdr {
-            nlmsg_len: std::mem::size_of::<Request>() as u32,
-            nlmsg_type: libc::RTM_GETROUTE,
-            nlmsg_flags: (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16,
-            nlmsg_seq: 1,
-            nlmsg_pid: pid,
-        },
-        rtm: RtMsg {
-            rtm_family: libc::AF_INET as u8,
-            rtm_dst_len: 0,
-            rtm_src_len: 0,
-            rtm_tos: 0,
-            rtm_table: libc::RT_TABLE_UNSPEC,
-            rtm_protocol: libc::RTPROT_UNSPEC,
-            rtm_scope: libc::RT_SCOPE_UNIVERSE,
-            rtm_type: libc::RTN_UNSPEC,
-            rtm_flags: 0,
-        },
-        rta: libc::rtattr {
-            rta_len: std::mem::size_of::<libc::rtattr>() as u16 + 4,
-            rta_type: libc::RTA_TABLE,
-        },
-        table: libc::RT_TABLE_MAIN as u32,
-    };
-
-    let mut dest_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    dest_addr.nl_family = libc::AF_NETLINK as u16;
-    let sent = unsafe {
-        libc::sendto(
-            sock_fd,
-            (&req as *const Request).cast(),
-            std::mem::size_of::<Request>(),
-            0,
-            (&dest_addr as *const libc::sockaddr_nl).cast(),
-            std::mem::size_of::<libc::sockaddr_nl>() as u32,
-        )
-    };
-    if sent != std::mem::size_of::<Request>() as isize {
-        unsafe { libc::close(sock_fd) };
-        return None;
-    }
-
-    // Dump replies are multi-part; a receive timeout guards against a
-    // missing NLMSG_DONE.
-    let timeout = libc::timeval {
-        tv_sec: 1,
-        tv_usec: 0,
-    };
-    unsafe {
-        libc::setsockopt(
-            sock_fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&timeout as *const libc::timeval).cast(),
-            std::mem::size_of::<libc::timeval>() as u32,
-        )
-    };
-
-    let mut buffer = vec![0u8; 16 * 1024];
     let mut min_metric = u32::MAX;
-    let mut best_ifindex: u32 = 0;
-
-    loop {
-        let received = unsafe {
-            libc::recvfrom(
-                sock_fd,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if received <= 0 {
-            break;
+    let mut best_ifindex = 0u32;
+    for msg in &messages {
+        if msg.msg_type != 24 {
+            continue;
         }
-        let received = received as usize;
-
-        // Walk nlmsghdr chain, 4-byte aligned.
-        let mut offset = 0usize;
-        let mut done = false;
-        while offset + std::mem::size_of::<libc::nlmsghdr>() <= received {
-            let nlh =
-                unsafe { buffer.as_ptr().add(offset).cast::<libc::nlmsghdr>().read_unaligned() };
-            if nlh.nlmsg_len < std::mem::size_of::<libc::nlmsghdr>() as u32
-                || offset + nlh.nlmsg_len as usize > received
-            {
-                break;
-            }
-            if nlh.nlmsg_seq != 1 || nlh.nlmsg_pid != pid {
-                offset += (nlh.nlmsg_len as usize + 3) & !3;
+        let p = &msg.payload;
+        if p.len() < 12 {
+            continue;
+        }
+        // rtm_family AF_INET(2), dst_len 0, scope != HOST(1), type != LOCAL(2).
+        if p[0] != 2 || p[1] != 0 || p[6] == 1 || p[7] == 2 {
+            continue;
+        }
+        let mut ifindex = 0u32;
+        let mut metric = 0u32;
+        let mut skip_route = false;
+        for (kind, value) in crate::netlink::attrs(p, 12) {
+            if value.len() < 4 {
                 continue;
             }
-            if nlh.nlmsg_type == libc::NLMSG_DONE as u16 {
-                done = true;
-                break;
-            }
-            if nlh.nlmsg_type == libc::NLMSG_ERROR as u16 || nlh.nlmsg_type != libc::RTM_NEWROUTE {
-                offset += (nlh.nlmsg_len as usize + 3) & !3;
-                continue;
-            }
-
-            let rtm = unsafe {
-                buffer
-                    .as_ptr()
-                    .add(offset + std::mem::size_of::<libc::nlmsghdr>())
-                    .cast::<RtMsg>()
-                    .read_unaligned()
-            };
-            if rtm.rtm_family != libc::AF_INET as u8
-                || rtm.rtm_dst_len != 0
-                || rtm.rtm_scope == RT_SCOPE_HOST
-                || rtm.rtm_type == RTN_LOCAL
-            {
-                offset += (nlh.nlmsg_len as usize + 3) & !3;
-                continue;
-            }
-
-            let attrs_start =
-                offset + std::mem::size_of::<libc::nlmsghdr>() + std::mem::size_of::<RtMsg>();
-            let attrs_len = nlh.nlmsg_len as usize
-                - std::mem::size_of::<libc::nlmsghdr>()
-                - std::mem::size_of::<RtMsg>();
-
-            let mut ifindex = 0u32;
-            let mut metric = 0u32;
-            let mut skip_route = false;
-            let mut attr_offset = 0usize;
-            while attr_offset + std::mem::size_of::<libc::rtattr>() <= attrs_len {
-                let rta = unsafe {
-                    buffer
-                        .as_ptr()
-                        .add(attrs_start + attr_offset)
-                        .cast::<libc::rtattr>()
-                        .read_unaligned()
-                };
-                if (rta.rta_len as usize) < std::mem::size_of::<libc::rtattr>()
-                    || attr_offset + rta.rta_len as usize > attrs_len
-                {
-                    break;
-                }
-                if (rta.rta_len as usize - std::mem::size_of::<libc::rtattr>()) >= 4 {
-                    let data = unsafe {
-                        buffer
-                            .as_ptr()
-                            .add(attrs_start + attr_offset + std::mem::size_of::<libc::rtattr>())
-                            .cast::<u32>()
-                            .read_unaligned()
-                    };
-                    match rta.rta_type {
-                        RTA_OIF => ifindex = data,
-                        RTA_GATEWAY => {
-                            if data == 0 {
-                                skip_route = true;
-                            }
-                        },
-                        RTA_PRIORITY => {
-                            if data >= min_metric {
-                                skip_route = true;
-                            }
-                            metric = data;
-                        },
-                        _ => {},
+            let data = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+            match kind {
+                4 => ifindex = data, // RTA_OIF
+                5 => {
+                    if data == 0 {
+                        skip_route = true;
                     }
-                }
-                attr_offset += (rta.rta_len as usize + 3) & !3;
+                }, // RTA_GATEWAY
+                6 => {
+                    if data >= min_metric {
+                        skip_route = true;
+                    }
+                    metric = data;
+                }, // RTA_PRIORITY
+                _ => {},
             }
-
-            if !skip_route && ifindex != 0 && metric < min_metric {
-                min_metric = metric;
-                best_ifindex = ifindex;
-                if min_metric == 0 {
-                    done = true;
-                    break;
-                }
-            }
-            offset += (nlh.nlmsg_len as usize + 3) & !3;
         }
-        if done {
-            break;
+        if !skip_route && ifindex != 0 && metric < min_metric {
+            min_metric = metric;
+            best_ifindex = ifindex;
+            if min_metric == 0 {
+                break;
+            }
         }
     }
-    unsafe { libc::close(sock_fd) };
-
     if min_metric == u32::MAX || best_ifindex == 0 {
         return None;
     }
-    // libc::c_char is i8 on x86_64 but u8 on aarch64; use the alias so the
-    // buffer matches if_indextoname's *mut c_char on every target.
-    let mut name_buf = [0 as libc::c_char; libc::IF_NAMESIZE];
-    let name = unsafe { libc::if_indextoname(best_ifindex, name_buf.as_mut_ptr()) };
-    if name.is_null() {
-        return None;
+    // ifindex to name via /sys/class/net (replaces if_indextoname).
+    for entry in std::fs::read_dir("/sys/class/net").ok()?.flatten() {
+        let idx = util::read_trimmed_in(&entry.path(), "ifindex")
+            .and_then(|v| v.parse::<u32>().ok());
+        if idx == Some(best_ifindex) {
+            return Some(entry.file_name().to_string_lossy().into_owned());
+        }
     }
-    Some(unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned())
+    None
 }
 
 /// BSD compile-coverage fallback: Linux netlink route tables and /sys/class/net
 /// do not exist here, so there is no default-route interface to report.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-unsafe fn default_route_ifname_impl() -> Option<String> {
+fn default_route_ifname_impl() -> Option<String> {
     None
 }
 
-/// Android/bionic fallback for the netlink dump above: libc's Android target
-/// has no rtattr definitions, so read the IPv4 default route from
-/// /proc/net/route instead (destination and mask 00000000; lowest metric
-/// wins, like the netlink path). On-link default routes with a zero gateway
-/// are accepted too; Android's mobile interfaces commonly use them.
+/// Android/bionic fallback: read the IPv4 default route from /proc/net/route
+/// instead (destination and mask 00000000; lowest metric wins, like the
+/// netlink path). On-link default routes with a zero gateway are accepted
+/// too; Android's mobile interfaces commonly use them.
 #[cfg(target_os = "android")]
-unsafe fn default_route_ifname_impl() -> Option<String> {
+fn default_route_ifname_impl() -> Option<String> {
     let content = std::fs::read_to_string("/proc/net/route").ok()?;
     let mut best_metric = u32::MAX;
     let mut best_ifname: Option<String> = None;
     for line in content.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 8
-            || fields[1] != "00000000"
-            || fields[7] != "00000000"
-        {
+        if fields.len() < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
             continue;
         }
         let metric = fields[6].parse::<u32>().unwrap_or(u32::MAX);

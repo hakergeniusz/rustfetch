@@ -26,6 +26,8 @@ mod module_formats;
 mod module_icons;
 mod modules;
 mod networking;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod netlink;
 mod parity;
 mod platform;
 mod render;
