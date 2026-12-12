@@ -134,11 +134,20 @@ diff -u "$rf/fastfetch.pipe" "$rf/rustfetch.pipe" | head -n 40
 Set `RUSTFETCH_FASTFETCH=/path/to/fastfetch` if you want the script to use a
 different binary.
 
-Expect a **non-empty diff**. The 2.67.1 build emits a different module set and
-different key names than the 2.71.0 reference this project mirrors, so changed
-rows and missing/new fields are normal and are not rustfetch regressions. Focus
-on shared keys (e.g. `OS`, `Host`, `Kernel`, `Uptime`, `CPU`, `Memory`, `Shell`)
-for a rough sanity check.
+Expect a **non-empty full diff**. The 2.67.1 build emits a different module set
+and different key names than the 2.71.0 reference this project mirrors, and
+upstream reworked the Android Battery/Display/DE detection around Binder IPC
+after 2.67.1, so changed rows and missing/new fields are normal there and are
+not rustfetch regressions.
+
+One part is gated, though: the script also compares just
+`OS:Host:Board:BIOS` with `--logo none`. Both binaries read those rows from
+Android system properties, and that upstream code did not change between
+2.67.1 and 2.71.0, so those rows must come out **byte-identical**. The script
+prints `OS/Host/Board/BIOS parity: PASS` or `DIFF` and exits non-zero on DIFF.
+CPU is deliberately excluded from the gate: upstream expands raw SoC codes
+(Snapdragon/Dimensity/Exynos marketing names) while rustfetch prints the raw
+`ro.soc.model` value for now.
 
 ## Known Android limitations
 
@@ -160,10 +169,20 @@ truncated:
   best-effort.
 - **glibc-only APIs are gated for Android.** Desktop code paths using
   `gnu_get_libc_version`, `utmpx`, netlink `rtattr` and glibc-specific ioctl
-  request numbers are being compiled out or replaced so the root crate builds
-  against bionic. Until that work lands, the build or `cargo check --target
-  aarch64-linux-android` will fail on those symbols; modules that depend on them
-  show reduced output on device even after it builds.
+  request numbers are compiled out or replaced with bionic equivalents, so
+  the root crate builds and type-checks against bionic (`termux.yml` in CI).
+  Modules that depended on them show reduced output on device.
+- **Identity rows come from system properties.** There are no os-release
+  files and no DMI tables on Android, so OS, Host, Board and BIOS are read
+  with `__system_property_get` (`ro.build.*`, `ro.product.*`, `ro.bootloader`),
+  exactly like upstream `os_android.c`/`host_android.c`. These rows match
+  the device's fastfetch byte-for-byte; the build script gates them.
+- **Battery, Display, DE and WM still differ.** `/sys/class/power_supply` is
+  closed to app UIDs and there is no `/sys/class/dmi`, while upstream 2.71.0
+  reads battery and display data over Binder IPC (SurfaceFlinger and friends,
+  reworked after 2.67.1). Expect those rows to be empty or different on
+  device; they are known gaps, not regressions. CPU names also differ when
+  upstream's SoC marketing-name tables kick in.
 - **Not a parity target.** Byte-for-byte parity is only claimed for desktop
   Linux with fastfetch 2.71.0. Android output is best-effort.
 
@@ -187,9 +206,9 @@ truncated:
 - **Linker errors (`cc`/`clang` not found).** Install the linker:
   `pkg install clang`.
 - **Compile errors mentioning `gnu_get_libc_version`, `rtattr`, `utmpx` or
-  ioctl request types.** These are the glibc-only APIs currently being gated
-  for Android. Pull the latest `main` (or the branch with those changes) and
-  rebuild; the CI `termux.yml` check turns green at the same time.
+  ioctl request types.** These are the glibc-only APIs gated for Android.
+  Pull the latest `main` and rebuild; the CI `termux.yml` check should be
+  green at the same commit.
 - **Smoke output looks empty.** Some modules legitimately return nothing on
   Android (see [Known Android limitations](#known-android-limitations)).
   `--version`, `--pipe` and `--format json` themselves should still exit 0.

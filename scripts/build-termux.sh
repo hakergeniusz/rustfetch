@@ -134,6 +134,24 @@ else
         printf '    diff: differences found; first 40 lines of %s:\n' "$scratch/diff.txt"
         head -n 40 "$scratch/diff.txt" || true
     fi
+
+    # OS identity rows are read from Android system properties by BOTH
+    # binaries, and that upstream code did not change between 2.67.1 and
+    # 2.71.0, so these rows must match byte-for-byte. A difference here is a
+    # real rustfetch regression, unlike the full-output diff above. CPU is
+    # excluded on purpose: upstream expands raw SoC codes to marketing
+    # names (Snapdragon/Dimensity/Exynos tables) which rustfetch does not
+    # port yet.
+    printf '\n==> OS/Host/Board/BIOS parity (must be byte-identical)\n'
+    "$rf_bin" --pipe --logo none --structure OS:Host:Board:BIOS > "$scratch/rustfetch.rows" 2>/dev/null || true
+    "$ff" --pipe --logo none --structure OS:Host:Board:BIOS > "$scratch/fastfetch.rows" 2>/dev/null || true
+    if diff -u "$scratch/fastfetch.rows" "$scratch/rustfetch.rows" > "$scratch/rows-diff.txt" 2>&1; then
+        printf '    OS/Host/Board/BIOS parity: PASS\n'
+    else
+        printf '    OS/Host/Board/BIOS parity: DIFF (real regression; first 40 lines):\n'
+        head -n 40 "$scratch/rows-diff.txt" || true
+        test_rc=1
+    fi
 fi
 
 printf '\nDone.\n'

@@ -9,10 +9,12 @@ name: Termux / Android check
 # The real build, install, smoke test and fastfetch --pipe diff run on the
 # device via scripts/build-termux.sh.
 #
-# This check is expected to go green once the Android gating of glibc-only APIs
-# (gnu_get_libc_version, utmpx, netlink rtattr, ioctl request types) lands.
-# Until then a failure here is the intended signal that the root crate still
-# assumes desktop glibc.
+# The Android gating of glibc-only APIs (gnu_get_libc_version, utmpx,
+# netlink rtattr, ioctl request types) has landed, so this check is green.
+# A failure here means the root crate started assuming desktop glibc again.
+# It is a type-check only: Android-only runtime paths (system properties for
+# OS/Host/Board/BIOS) are exercised on the device by scripts/build-termux.sh,
+# which gates those rows byte-for-byte against the device fastfetch.
 
 on:
   push:
