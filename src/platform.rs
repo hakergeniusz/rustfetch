@@ -3,7 +3,6 @@
 //! sysinfo the kernel/OS modules use. Computed once, read from all module
 //! threads.
 
-use std::ffi::CStr;
 use std::sync::OnceLock;
 
 pub struct Sysinfo {
@@ -30,50 +29,43 @@ pub struct Platform {
     pub sysinfo: Sysinfo,
 }
 
-/// read_strbuf of a fixed utsname/passwd char array field.
-unsafe fn c_array_str(pointer: *const libc::c_char) -> String {
-    if pointer.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(pointer).to_string_lossy().into_owned() }
-}
-
 /// ffStrbufTrimSpace: leading and trailing whitespace.
 fn trim_space(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// The passwd entry for the given uid parsed from /etc/passwd (name, gecos,
+/// dir, shell), replacing getpwuid's static-storage copy. Android has no
+/// /etc/passwd; callers fall back to environment variables there.
+fn passwd_entry(uid: u32) -> Option<(String, String, String, String)> {
+    let content = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 7 && fields[2].parse::<u32>().ok() == Some(uid) {
+            return Some((
+                fields[0].to_string(),
+                trim_space(fields[4]),
+                fields[5].to_string(),
+                fields[6].to_string(),
+            ));
+        }
+    }
+    None
+}
+
 fn init() -> Platform {
     let pid = std::process::id();
-    let uid = unsafe { libc::getuid() };
-    // getpwuid returns a pointer into static storage; copy the fields now.
-    let pwd = unsafe {
-        let pointer = libc::getpwuid(uid);
-        if pointer.is_null() {
-            None
-        } else {
-            Some((
-                c_array_str((*pointer).pw_name),
-                trim_space(&c_array_str((*pointer).pw_gecos)),
-                c_array_str((*pointer).pw_dir),
-                c_array_str((*pointer).pw_shell),
-            ))
-        }
-    };
+    let uid = rustix::process::getuid().as_raw();
+    let pwd = passwd_entry(uid);
 
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-    if unsafe { libc::uname(&mut uts) } != 0 {
-        uts = unsafe { std::mem::zeroed() };
-    }
-    let (sysname, nodename, release, version, machine) = unsafe {
-        (
-            c_array_str(uts.sysname.as_ptr()),
-            c_array_str(uts.nodename.as_ptr()),
-            c_array_str(uts.release.as_ptr()),
-            c_array_str(uts.version.as_ptr()),
-            c_array_str(uts.machine.as_ptr()),
-        )
-    };
+    let uts = rustix::system::uname();
+    let (sysname, nodename, release, version, machine) = (
+        uts.sysname().to_string_lossy().into_owned(),
+        uts.nodename().to_string_lossy().into_owned(),
+        uts.release().to_string_lossy().into_owned(),
+        uts.version().to_string_lossy().into_owned(),
+        uts.machine().to_string_lossy().into_owned(),
+    );
 
     // getExePath: /proc/self/exe through realpath(), falling back to the
     // raw link target when realpath fails (dangling symlink).
@@ -101,7 +93,7 @@ fn init() -> Platform {
         cwd.push('/');
     }
 
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let page_size = rustix::param::page_size() as u64;
     let sysinfo = Sysinfo {
         name: sysname,
         release,

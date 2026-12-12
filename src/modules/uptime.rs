@@ -39,10 +39,7 @@ pub fn detect() -> Result<UptimeResult, String> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // clock_gettime(CLOCK_BOOTTIME) fallback.
-        let mut timespec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut timespec) } != 0 {
-            return Err("clock_gettime(CLOCK_BOOTTIME) failed".to_string());
-        }
+        let timespec = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
         let uptime = (timespec.tv_sec.max(0) as u64) * 1000 + (timespec.tv_nsec as u64) / 1_000_000;
         Ok(UptimeResult { uptime, boot_time: now_millis().saturating_sub(uptime) })
     }

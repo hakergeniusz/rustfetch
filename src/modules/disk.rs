@@ -4,7 +4,11 @@
 //! detection/disk/disk_linux.c. Text skips types outside the default
 //! showTypes (regular/external/read-only); JSON reports every entry.
 
-use std::{os::unix::fs::MetadataExt, sync::mpsc, time::Duration};
+use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    sync::mpsc,
+    time::Duration,
+};
 
 use crate::{
     instance::Instance,
@@ -91,15 +95,7 @@ fn is_physical_device(entry: &MountEntry) -> bool {
         return false;
     }
     // Only block devices count.
-    let Ok(c_path) = std::ffi::CString::new(entry.fsname.as_str()) else {
-        return false;
-    };
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: c_path is a valid NUL-terminated path; stat only writes into stat.
-    if unsafe { libc::stat(c_path.as_ptr(), &mut stat) } != 0 {
-        return false;
-    }
-    (stat.st_mode & libc::S_IFMT) == libc::S_IFBLK
+    std::fs::metadata(&entry.fsname).is_ok_and(|md| md.file_type().is_block_device())
 }
 
 /// detectNameFromPath: the directory entry whose inode equals the device's.
@@ -121,15 +117,10 @@ fn detect_name_from_path(device_ino: impl Into<u64>, base: &std::path::Path) -> 
 
 /// detectName: the device's label symlink name, then its partition label.
 fn detect_name(mount_from: &str) -> String {
-    let Ok(c_path) = std::ffi::CString::new(mount_from) else {
+    let Ok(device_stat) = std::fs::metadata(mount_from) else {
         return String::new();
     };
-    let mut device_stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: c_path is a valid NUL-terminated path; stat only writes into device_stat.
-    if unsafe { libc::stat(c_path.as_ptr(), &mut device_stat) } != 0 {
-        return String::new();
-    }
-    let ino = device_stat.st_ino;
+    let ino = device_stat.ino();
 
     let mut name = detect_name_from_path(ino, std::path::Path::new("/dev/disk/by-label/"))
         .or_else(|| detect_name_from_path(ino, std::path::Path::new("/dev/disk/by-partlabel/")))
@@ -207,7 +198,7 @@ struct RawStats {
     create_time: u64,
 }
 
-fn read_stats(c_path: &std::ffi::CString) -> RawStats {
+fn read_stats(path: &str) -> RawStats {
     let mut stats = RawStats {
         bytes_total: 0,
         bytes_free: 0,
@@ -216,73 +207,27 @@ fn read_stats(c_path: &std::ffi::CString) -> RawStats {
         create_time: 0,
     };
 
-    let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: c_path is valid for the call; statvfs only writes into fs.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut fs) } != 0 {
+    let Ok(fs) = rustix::fs::statvfs(path) else {
         return stats; // zeroed values
-    }
+    };
 
-    let frsize = fs.f_frsize as u64;
-    stats.bytes_total = fs.f_blocks as u64 * frsize;
+    let frsize = fs.f_frsize;
+    stats.bytes_total = fs.f_blocks * frsize;
     // calcType defaults to FREE.
-    stats.bytes_free = fs.f_bfree as u64 * frsize;
+    stats.bytes_free = fs.f_bfree * frsize;
 
     if fs.f_files >= fs.f_ffree {
         stats.files_total = fs.f_files as u32;
         stats.files_used = stats.files_total - fs.f_ffree as u32;
     }
 
-    // SYS_statx is Linux-only; other targets keep create_time unset.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // Birth time via statx (std surfaces it as created()); birth times
+    // before Linux existed are noise, like upstream's threshold.
+    if let Ok(created) = std::fs::metadata(path).and_then(|md| md.created())
+        && let Ok(elapsed) = created.duration_since(std::time::UNIX_EPOCH)
+        && elapsed.as_secs() > 685_065_600
     {
-    // SYS_statx with STATX_BTIME; birth times before Linux existed are noise.
-    //
-    // The buffer must match the kernel UAPI struct exactly: the syscall has
-    // no buffer-size argument and always copies the full 256-byte struct,
-    // so a short buffer is a stack overflow (absorbed by debug builds'
-    // larger frames, fatal in release).
-    #[repr(C)]
-    struct StatxTimestamp {
-        sec: i64,
-        nsec: u32,
-        reserved: i32,
-    }
-    #[repr(C)]
-    struct Statx {
-        mask: u32,
-        blksize: u32,
-        attributes: u64,
-        nlink: u32,
-        uid: u32,
-        gid: u32,
-        mode: u16,
-        spare0: u16,
-        ino: u64,
-        size: u64,
-        blocks: u64,
-        attributes_mask: u64,
-        atime: StatxTimestamp,
-        btime: StatxTimestamp,
-        ctime: StatxTimestamp,
-        mtime: StatxTimestamp,
-        rdev_major: u32,
-        rdev_minor: u32,
-        dev_major: u32,
-        dev_minor: u32,
-        mnt_id: u64,
-        // Everything newer kernels fill (dio read/write alignments, memcg
-        // id, future spares) lands in this tail.
-        spare: [u8; 104],
-    }
-    const _: () = assert!(std::mem::size_of::<Statx>() == 256);
-    let mut stx: Statx = unsafe { std::mem::zeroed() };
-    // SAFETY: the syscall only writes into stx; c_path stays valid.
-    let ret = unsafe {
-        libc::syscall(libc::SYS_statx, 0, c_path.as_ptr(), 0, 0x800u32, &mut stx as *mut Statx)
-    };
-    if ret == 0 && (stx.mask & 0x800) != 0 && stx.btime.sec > 685065600 {
-        stats.create_time = (stx.btime.sec as u64 * 1000) + (stx.btime.nsec as u64 / 1_000_000);
-    }
+        stats.create_time = elapsed.as_millis() as u64;
     }
 
     stats
@@ -295,16 +240,14 @@ fn read_stats(c_path: &std::ffi::CString) -> RawStats {
 /// hidden from the default text output; the abandoned thread cannot keep the
 /// process alive once the probe is abandoned.
 fn detect_stats(disk: &mut DiskResult) {
-    let Ok(c_path) = std::ffi::CString::new(disk.mountpoint.as_str()) else {
-        return;
-    };
+    let path = disk.mountpoint.clone();
     let (sender, receiver) = mpsc::channel();
     // Dropping the handle detaches the thread: joining a probe stuck inside a
     // hung mount would reintroduce the freeze.
     if std::thread::Builder::new()
         .name("disk-stats".into())
         .spawn(move || {
-            let _ = sender.send(read_stats(&c_path));
+            let _ = sender.send(read_stats(&path));
         })
         .is_err()
     {
@@ -593,10 +536,7 @@ mod tests {
 
     #[test]
     fn missing_mountpoint_reports_zero_stats() {
-        let Ok(path) = std::ffi::CString::new("/nonexistent/rustfetch-disk-probe") else {
-            return;
-        };
-        let stats = read_stats(&path);
+        let stats = read_stats("/nonexistent/rustfetch-disk-probe");
         assert_eq!(stats.bytes_total, 0);
         assert_eq!(stats.files_total, 0);
         assert_eq!(stats.create_time, 0);

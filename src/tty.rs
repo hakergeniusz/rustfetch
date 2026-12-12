@@ -3,6 +3,8 @@
 //! the tty, then poll+read chunks until `parse` accepts the accumulated
 //! bytes — 1s per poll, like FF_IO_TERM_RESP_WAIT_MS.
 
+use std::io::{Read as _, Write as _};
+
 /// vsscanf's three outcomes over the accumulated buffer: every parameter
 /// assigned (success), the first assigned but the scan incomplete (the
 /// caller keeps polling for more chunks), or nothing assigned (`ret == 0`
@@ -83,56 +85,56 @@ pub(crate) fn parse_cpr(buffer: &[u8]) -> Scan<(u16, u16)> {
     }
 }
 
+fn open_tty() -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open("/dev/tty")
+        .ok()
+}
+
 /// Writes `request` to /dev/tty and reads the answer, parsed per chunk
 /// over the accumulated bytes; the error strings are ffGetTerminalResponse's.
 pub(crate) fn response_with<T>(request: &[u8], parse: impl Fn(&[u8]) -> Scan<T>) -> Result<T, &'static str> {
-    let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-    if fd < 0 {
+    let Some(file) = open_tty() else {
         return Err("open(\"/dev/tty\", O_RDWR | O_NOCTTY | O_CLOEXEC) failed");
-    }
-    let result = unsafe {
-        let mut old_term: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(fd, &mut old_term) != 0 {
-            libc::close(fd);
-            return Err("tcgetattr(STDIN_FILENO, &oldTerm) failed");
-        }
-        let mut new_term = old_term;
-        new_term.c_lflag &= !(libc::ICANON | libc::ECHO);
-        if libc::tcsetattr(fd, libc::TCSAFLUSH, &new_term) != 0 {
-            libc::close(fd);
-            return Err("tcsetattr(STDIN_FILENO, TCSAFLUSH, &newTerm)");
-        }
-        // ffWriteFDData's failure is unchecked upstream; a dead tty then
-        // fails at the poll below, like this fallthrough does.
-        let mut written = 0usize;
-        while written < request.len() {
-            let n = libc::write(fd, request[written..].as_ptr().cast(), request.len() - written);
-            if n <= 0 {
-                break;
-            }
-            written += n as usize;
-        }
-        let outcome = poll_response(fd, &parse);
-        libc::tcsetattr(fd, libc::TCSAFLUSH, &old_term);
-        outcome
     };
-    unsafe { libc::close(fd) };
-    result
+    let Ok(old_term) = rustix::termios::tcgetattr(&file) else {
+        return Err("tcgetattr(STDIN_FILENO, &oldTerm) failed");
+    };
+    let mut new_term = old_term.clone();
+    new_term.local_modes.remove(
+        rustix::termios::LocalModes::ICANON | rustix::termios::LocalModes::ECHO,
+    );
+    if rustix::termios::tcsetattr(&file, rustix::termios::OptionalActions::Flush, &new_term).is_err() {
+        return Err("tcsetattr(STDIN_FILENO, TCSAFLUSH, &newTerm)");
+    }
+    // ffWriteFDData's failure is unchecked upstream; a dead tty then
+    // fails at the poll below, like this fallthrough does.
+    let mut written = 0usize;
+    while written < request.len() {
+        match (&file).write(&request[written..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => written += n,
+        }
+    }
+    let outcome = poll_response(&file, &parse);
+    let _ = rustix::termios::tcsetattr(&file, rustix::termios::OptionalActions::Flush, &old_term);
+    outcome
 }
 
 /// The poll+read loop behind ffGetTerminalResponse: one poll before the
 /// first read, another before every further chunk, and vsscanf's ret
 /// mapped onto the Scan outcomes.
-fn poll_response<T>(fd: i32, parse: impl Fn(&[u8]) -> Scan<T>) -> Result<T, &'static str> {
-    let poll = |fd: i32| -> bool {
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe { libc::poll(&mut poll_fd, 1, 1000) > 0 }
+fn poll_response<T>(file: &std::fs::File, parse: impl Fn(&[u8]) -> Scan<T>) -> Result<T, &'static str> {
+    let poll = |file: &std::fs::File| -> bool {
+        let mut fds = [rustix::event::PollFd::new(file, rustix::event::PollFlags::IN)];
+        let timeout = rustix::time::Timespec { tv_sec: 1, tv_nsec: 0 };
+        rustix::event::poll(&mut fds, Some(&timeout)).is_ok_and(|n| n > 0)
     };
-    if !poll(fd) {
+    if !poll(file) {
         return Err("poll(/dev/tty) timeout or failed");
     }
     let mut buffer = Vec::with_capacity(1024);
@@ -144,17 +146,20 @@ fn poll_response<T>(fd: i32, parse: impl Fn(&[u8]) -> Scan<T>) -> Result<T, &'st
             return Err("read(STDIN_FILENO, buffer, sizeof(buffer) - 1) failed");
         }
         let mut chunk = [0u8; 1024];
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), room) };
-        if n <= 0 {
-            return Err("read(STDIN_FILENO, buffer, sizeof(buffer) - 1) failed");
-        }
-        buffer.extend_from_slice(&chunk[..n as usize]);
+        let mut reader = file;
+        let n = match reader.read(&mut chunk[..room]) {
+            Ok(0) | Err(_) => {
+                return Err("read(STDIN_FILENO, buffer, sizeof(buffer) - 1) failed");
+            },
+            Ok(n) => n,
+        };
+        buffer.extend_from_slice(&chunk[..n]);
         match parse(&buffer) {
             Scan::Matched(value) => return Ok(value),
             Scan::Failed => return Err("vsscanf(buffer, format, args) failed"),
             Scan::Partial => {},
         }
-        if !poll(fd) {
+        if !poll(file) {
             return Err("poll(/dev/tty) timeout or failed");
         }
     }

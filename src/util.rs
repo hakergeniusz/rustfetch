@@ -8,26 +8,18 @@ pub fn read_file(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// ffSettingsGetAndroidProperty: one bionic system property via
-/// `__system_property_get`. Values are at most PROP_VALUE_MAX-1 bytes and are
-/// never empty when the property exists. Android only; other targets have no
-/// system properties to read.
+/// ffSettingsGetAndroidProperty: one bionic system property, read through
+/// the android_system_properties crate (which performs the same
+/// __system_property_get internally). Empty values count as missing,
+/// matching upstream's len <= 0 check. Android only.
 #[cfg(target_os = "android")]
 pub fn android_property(name: &str) -> Option<String> {
-    let Ok(c_name) = std::ffi::CString::new(name) else {
-        return None;
-    };
-    let mut buffer = [0u8; libc::PROP_VALUE_MAX as usize];
-    // SAFETY: c_name is NUL-terminated and buffer outlives the call; bionic
-    // writes at most PROP_VALUE_MAX-1 chars plus a NUL into value.
-    let len = unsafe {
-        libc::__system_property_get(c_name.as_ptr(), buffer.as_mut_ptr().cast::<libc::c_char>())
-    };
-    if len <= 0 {
-        return None;
-    }
-    let len = (len as usize).min(buffer.len() - 1);
-    Some(String::from_utf8_lossy(&buffer[..len]).into_owned())
+    use std::sync::OnceLock;
+    static PROPS: OnceLock<android_system_properties::AndroidSystemProperties> = OnceLock::new();
+    PROPS
+        .get_or_init(android_system_properties::AndroidSystemProperties::new)
+        .get(name)
+        .filter(|value| !value.is_empty())
 }
 
 /// Reads a file and returns its trimmed contents, or None when unreadable or empty.

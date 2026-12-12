@@ -12,7 +12,6 @@
 //! fallback; the value is the pretty name plus the version when one is
 //! found.
 
-use std::ffi::CStr;
 
 use crate::{
     instance::Instance,
@@ -84,12 +83,11 @@ pub(crate) fn process_basic_info(pid: u32) -> Option<(String, u32)> {
     process_basic_info_full(pid).map(|(comm, ppid, _)| (comm, ppid))
 }
 
-/// access(path, X_OK).
+/// access(path, X_OK) approximated by the mode bits (real-uid ACL nuances
+/// aside, this is the same answer for ordinary paths).
 fn x_ok(path: &str) -> bool {
-    match std::ffi::CString::new(path) {
-        Ok(c) => unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 },
-        Err(_) => false,
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|md| md.permissions().mode() & 0o111 != 0)
 }
 
 /// ffProcessGetInfoLinux: exe from the cmdline's arg0 (for interpreters,
@@ -534,73 +532,67 @@ pub(crate) fn terminal_response<T>(
     n_params: usize,
     parse: ResponseParser<'_, T>,
 ) -> Option<T> {
-    let fd = unsafe {
-        libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
-    };
-    if fd < 0 {
-        return None;
-    }
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open("/dev/tty")
+        .ok()?;
     let mut result = None;
-    unsafe {
-        let mut old_term: libc::termios = std::mem::zeroed();
-        'query: {
-            if libc::tcgetattr(fd, &mut old_term) != 0 {
-                break 'query;
-            }
-            let mut new_term = old_term;
-            new_term.c_lflag &= !(libc::ICANON | libc::ECHO);
-            if libc::tcsetattr(fd, libc::TCSAFLUSH, &new_term) != 0 {
-                break 'query;
-            }
+    let old_term = rustix::termios::tcgetattr(&file).ok();
+    'query: {
+        let Some(old_term) = &old_term else { break 'query };
+        let mut new_term = old_term.clone();
+        new_term.local_modes.remove(
+            rustix::termios::LocalModes::ICANON | rustix::termios::LocalModes::ECHO,
+        );
+        if rustix::termios::tcsetattr(&file, rustix::termios::OptionalActions::Flush, &new_term).is_err() {
+            break 'query;
+        }
 
-            let mut written = 0usize;
-            while written < request.len() {
-                let n =
-                    libc::write(fd, request[written..].as_ptr().cast(), request.len() - written);
-                if n <= 0 {
-                    break 'query;
-                }
-                written += n as usize;
-            }
-
-            let mut buffer: Vec<u8> = Vec::new();
-            loop {
-                let mut poll_fd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                if libc::poll(&mut poll_fd, 1, 1000) <= 0 {
-                    break 'query;
-                }
-                // The 1023-byte cap matches the upstream fixed buffer; a
-                // full buffer makes read() ask for zero bytes and fail.
-                if buffer.len() >= 1023 {
-                    break 'query;
-                }
-                let mut chunk = [0u8; 1024];
-                let n = libc::read(
-                    fd,
-                    chunk.as_mut_ptr().cast(),
-                    (1023 - buffer.len()).min(chunk.len()),
-                );
-                if n <= 0 {
-                    break 'query;
-                }
-                buffer.extend_from_slice(&chunk[..n as usize]);
-
-                let (matched, value) = parse(&buffer);
-                if matched == 0 {
-                    break 'query;
-                }
-                if matched >= n_params {
-                    result = value;
-                    break 'query;
-                }
+        let mut written = 0usize;
+        while written < request.len() {
+            match (&file).write(&request[written..]) {
+                Ok(0) | Err(_) => break 'query,
+                Ok(n) => written += n,
             }
         }
-        libc::tcsetattr(fd, libc::TCSAFLUSH, &old_term);
-        libc::close(fd);
+
+        let mut buffer: Vec<u8> = Vec::new();
+        loop {
+            let mut fds = [rustix::event::PollFd::new(&file, rustix::event::PollFlags::IN)];
+            let timeout = rustix::time::Timespec { tv_sec: 1, tv_nsec: 0 };
+            if !rustix::event::poll(&mut fds, Some(&timeout)).is_ok_and(|n| n > 0) {
+                break 'query;
+            }
+            // The 1023-byte cap matches the upstream fixed buffer; a
+            // full buffer makes read ask for zero bytes and fail.
+            if buffer.len() >= 1023 {
+                break 'query;
+            }
+            let mut chunk = [0u8; 1024];
+            let room = (1023 - buffer.len()).min(chunk.len());
+            let mut reader = &file;
+            let n = match reader.read(&mut chunk[..room]) {
+                Ok(0) | Err(_) => break 'query,
+                Ok(n) => n,
+            };
+            buffer.extend_from_slice(&chunk[..n]);
+
+            let (matched, value) = parse(&buffer);
+            if matched == 0 {
+                break 'query;
+            }
+            if matched >= n_params {
+                result = value;
+                break 'query;
+            }
+        }
+    }
+    if let Some(old_term) = &old_term {
+        let _ = rustix::termios::tcsetattr(&file, rustix::termios::OptionalActions::Flush, old_term);
     }
     result
 }
@@ -1088,15 +1080,12 @@ fn get_terminal_version(process_name: &str, exe: &str) -> String {
 
 // ---- detection assembly ----
 
-/// ttyname of an fd.
+/// ttyname of an fd, via /proc/self/fd (the symlink target is the device
+/// path, e.g. /dev/pts/3).
 fn tty_name_fd(fd: i32) -> String {
-    unsafe {
-        let ptr = libc::ttyname(fd);
-        if ptr.is_null() {
-            return String::new();
-        }
-        CStr::from_ptr(ptr).to_string_lossy().into_owned()
-    }
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Wrapper processes the shell walk skips; a process whose name equals the

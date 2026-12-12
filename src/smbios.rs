@@ -214,44 +214,20 @@ fn parse_prop_line(content: &str, key: &str) -> Option<String> {
     })
 }
 
-/// readPhysicalMemory: pread, falling back to a page-aligned mmap copy.
+/// readPhysicalMemory: pread loop over /dev/mem. The upstream mmap
+/// fallback for short preads is dropped: read_at handles unaligned
+/// offsets, and this path only runs with /dev/mem access (root).
 fn read_physical_memory_at(address: u64, length: u32) -> Option<Vec<u8>> {
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::fs::FileExt;
     let file = std::fs::File::open("/dev/mem").ok()?;
-    let fd = file.as_raw_fd();
-
     let mut buffer = vec![0u8; length as usize];
-    // SAFETY: pread on an owned fd into our own buffer of matching length.
-    let read = unsafe {
-        libc::pread(fd, buffer.as_mut_ptr() as *mut libc::c_void, length as usize, address as libc::off_t)
-    };
-    if read == length as isize {
-        return Some(buffer);
+    let mut done = 0usize;
+    while done < buffer.len() {
+        match file.read_at(&mut buffer[done..], address + done as u64) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => done += n,
+        }
     }
-
-    let page_mask = !(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 - 1);
-    let aligned = address & page_mask;
-    let page_offset = (address - aligned) as usize;
-    let map_length = page_offset + length as usize;
-    // SAFETY: MAP_SHARED read-only mapping of /dev/mem, unmapped below.
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            map_length,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            fd,
-            aligned as libc::off_t,
-        )
-    };
-    if map == libc::MAP_FAILED {
-        return None;
-    }
-    // SAFETY: map_length bytes are readable from the successful mapping.
-    let mapped = unsafe { std::slice::from_raw_parts(map as *const u8, map_length) };
-    buffer.copy_from_slice(&mapped[page_offset..page_offset + length as usize]);
-    // SAFETY: releases the mapping made above.
-    unsafe { libc::munmap(map, map_length) };
     Some(buffer)
 }
 
