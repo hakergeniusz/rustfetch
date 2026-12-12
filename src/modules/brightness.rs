@@ -1,10 +1,7 @@
 //! `brightness` module: monitor brightness, ported from brightness_linux.c.
-//! Backlight devices under /sys/class/backlight first; when they cover fewer
-//! monitors than the display server reports, external displays are probed
-//! over DDC/CI through /dev/i2c-*. The probed bus numbers are cached in the
-//! same file fastfetch uses (~/.cache/fastfetch/brightness/i2c_cache.txt).
-
-use std::path::PathBuf;
+//! Backlight devices under /sys/class/backlight. External displays over
+//! DDC/CI (I2C ioctls in upstream) are not probed: there is no safe-Rust
+//! ioctl API, so only kernel backlight devices are reported.
 
 use crate::{
     instance::Instance,
@@ -13,126 +10,8 @@ use crate::{
     util,
 };
 
-/// Call `ioctl(2)` with a request cast to the type the target expects.
-///
-/// glibc declares the request as `c_ulong`, while bionic (Android) declares it
-/// as `c_int`; `as _` lets the compiler pick the right type on each target.
-#[inline]
-unsafe fn portable_ioctl<T>(fd: libc::c_int, request: libc::c_ulong, arg: *mut T) -> libc::c_int {
-    // SAFETY: the caller guarantees `fd` and `arg` are valid for `request`.
-    unsafe { libc::ioctl(fd, request as _, arg) }
-}
-
-const I2C_RDWR: libc::c_ulong = 0x0707;
-const I2C_M_RD: u16 = 0x0001;
-const DDC_EDID_ADDR: u16 = 0x50;
-const DDC_CI_ADDR: u16 = 0x37;
-const DDC_CI_WRITE_ADDR: u16 = DDC_CI_ADDR << 1;
-const DDC_CI_RESPONSE_CHECKSUM_ADDR: u8 = 0x50;
-const VCP_RESPONSE_BUFFER_SIZE: usize = 12;
-
-#[repr(C)]
-struct I2cMsg {
-    addr: u16,
-    flags: u16,
-    len: u16,
-    buf: *mut u8,
-}
-
-#[repr(C)]
-struct I2cRdwrIoctlData {
-    msgs: *mut I2cMsg,
-    nmsgs: u32,
-}
-
-/// XOR checksum over the (write) address and payload.
-fn ddc_checksum(address: u8, data: &[u8]) -> u8 {
-    data.iter().fold(address, |checksum, &byte| checksum ^ byte)
-}
-
-/// GetVCP Feature 0x10 (luminance) request.
-fn build_get_vcp_request() -> [u8; 5] {
-    let mut request = [0u8; 5];
-    request[0] = 0x51; // VCP_COMMAND
-    request[1] = 0x80 | 2; // MAKE_HEADER(2)
-    request[2] = 0x01; // GET_VCP
-    request[3] = 0x10; // LUMINANCE_OPCODE
-    request[4] = ddc_checksum(DDC_CI_WRITE_ADDR as u8, &request[..4]);
-    request
-}
-
-fn validate_get_vcp_response(response: &[u8; VCP_RESPONSE_BUFFER_SIZE]) -> bool {
-    if response[0] != DDC_CI_WRITE_ADDR as u8
-        || response[1] != (0x80 | 8)
-        || response[2] != 0x02
-        || response[3] != 0x00
-        || response[4] != 0x10
-        || response[5] != 0x00
-    {
-        return false;
-    }
-    ddc_checksum(DDC_CI_RESPONSE_CHECKSUM_ADDR, &response[..10]) == response[10]
-}
-
-unsafe fn i2c_rdwr(fd: libc::c_int, msgs: &mut [I2cMsg]) -> bool {
-    let mut data = I2cRdwrIoctlData {
-        msgs: msgs.as_mut_ptr(),
-        nmsgs: msgs.len() as u32,
-    };
-    (unsafe { portable_ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) }) == msgs.len() as i32
-}
-
-/// One DDC/CI GetVCP round trip: write the request, pause, read the reply.
-unsafe fn read_ddc_response(fd: libc::c_int) -> Option<[u8; VCP_RESPONSE_BUFFER_SIZE]> {
-    let request = build_get_vcp_request();
-
-    let mut write_msg = I2cMsg {
-        addr: DDC_CI_ADDR,
-        flags: 0,
-        len: request.len() as u16,
-        buf: request.as_ptr() as *mut u8,
-    };
-    if !unsafe { i2c_rdwr(fd, std::slice::from_mut(&mut write_msg)) } {
-        return None;
-    }
-
-    std::thread::sleep(std::time::Duration::from_millis(10));
-
-    let mut response = [0u8; VCP_RESPONSE_BUFFER_SIZE];
-    let mut read_msg = I2cMsg {
-        addr: DDC_CI_ADDR,
-        flags: I2C_M_RD,
-        len: response.len() as u16,
-        buf: response.as_mut_ptr(),
-    };
-    if !unsafe { i2c_rdwr(fd, std::slice::from_mut(&mut read_msg)) } {
-        return None;
-    }
-    validate_get_vcp_response(&response).then_some(response)
-}
-
-/// EDID over DDC: set the offset byte, then read 128 bytes.
-unsafe fn read_edid(fd: libc::c_int) -> Option<[u8; 128]> {
-    let mut offset = [0u8];
-    let mut edid = [0u8; 128];
-    let mut msgs = [
-        I2cMsg {
-            addr: DDC_EDID_ADDR,
-            flags: 0,
-            len: 1,
-            buf: offset.as_mut_ptr(),
-        },
-        I2cMsg {
-            addr: DDC_EDID_ADDR,
-            flags: I2C_M_RD,
-            len: edid.len() as u16,
-            buf: edid.as_mut_ptr(),
-        },
-    ];
-    unsafe { i2c_rdwr(fd, &mut msgs) }.then_some(edid)
-}
-
-/// ffEdidGetName: the model-name descriptor block, else vendor+model id.
+/// Monitor name from a 128-byte EDID block (descriptor tag 0xFC, else
+/// PNP vendor + model hex).
 fn edid_name(edid: &[u8; 128]) -> String {
     let mut i = 0x36;
     while i < 0x7E {
@@ -231,146 +110,10 @@ fn detect_with_backlight(result: &mut Vec<Brightness>) {
 
 /// The bus numbers probed successfully last time, shared with fastfetch's
 /// own cache file.
-fn cache_path() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
-    };
-    Some(base.join("fastfetch/brightness/i2c_cache.txt"))
-}
-
-fn load_cache() -> Vec<i32> {
-    let Some(path) = cache_path() else {
-        return Vec::new();
-    };
-    let Some(content) = util::read_file(path.to_string_lossy().as_ref()) else {
-        return Vec::new();
-    };
-    let mut tokens = content.split_whitespace();
-    let Some(count) = tokens.next().and_then(|c| c.parse::<usize>().ok()) else {
-        return Vec::new();
-    };
-    let devices: Vec<i32> = tokens
-        .filter_map(|dev| dev.parse::<i32>().ok())
-        .filter(|dev| (0..100).contains(dev))
-        .take(count)
-        .collect();
-    if devices.len() == count {
-        devices
-    } else {
-        Vec::new()
-    }
-}
-
-fn save_cache(devices: &[i32]) {
-    if devices.is_empty() {
-        return;
-    }
-    let Some(path) = cache_path() else {
-        return;
-    };
-    let content = format!(
-        "{} {}",
-        devices.len(),
-        devices.iter().map(|dev| dev.to_string()).collect::<Vec<_>>().join(" ")
-    );
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, content);
-}
-
-/// Scan /dev/i2c-0..99 for displays answering the luminance GetVCP.
-fn scan_i2c_devices() -> Vec<i32> {
-    let mut devices = Vec::new();
-    for bus in 0..100i32 {
-        let Some(fd) = open_bus(bus) else {
-            continue;
-        };
-        let compatible = unsafe { read_ddc_response(fd) }.is_some();
-        unsafe { libc::close(fd) };
-        if compatible {
-            devices.push(bus);
-        }
-    }
-    devices
-}
-
-fn open_bus(bus: i32) -> Option<libc::c_int> {
-    let cpath = std::ffi::CString::new(format!("/dev/i2c-{bus}")).ok()?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    (fd >= 0).then_some(fd)
-}
-
-/// Probe one cached/scan bus; a valid luminance response adds a result.
-unsafe fn probe_bus(bus: i32, result: &mut Vec<Brightness>) -> bool {
-    let Some(fd) = open_bus(bus) else {
-        return false;
-    };
-    let probe = (|| {
-        let response = unsafe { read_ddc_response(fd)? };
-        let current = ((response[8] as u32) << 8) + response[9] as u32;
-        let max = ((response[6] as u32) << 8) + response[7] as u32;
-        if max == 0 || current > max {
-            return None;
-        }
-        let name = unsafe { read_edid(fd) }
-            .map(|edid| edid_name(&edid))
-            .unwrap_or_else(|| format!("I2C-{bus}"));
-        Some(Brightness {
-            name,
-            current: current as f64,
-            max: max as f64,
-            min: 0.0,
-            builtin: false,
-        })
-    })();
-    unsafe { libc::close(fd) };
-    match probe {
-        Some(display) => {
-            result.push(display);
-            true
-        },
-        None => false,
-    }
-}
-
-fn detect_with_ddcci(result: &mut Vec<Brightness>) -> bool {
-    let mut devices = load_cache();
-    if devices.is_empty() {
-        devices = scan_i2c_devices();
-    }
-    let mut validated: Vec<i32> = Vec::new();
-    for &bus in &devices {
-        if unsafe { probe_bus(bus, result) } {
-            validated.push(bus);
-        }
-    }
-
-    if validated.is_empty() {
-        // The cache can outlive the monitor it was built for: rescan once.
-        devices = scan_i2c_devices();
-        for &bus in &devices {
-            if unsafe { probe_bus(bus, result) } {
-                validated.push(bus);
-            }
-        }
-    }
-
-    if !validated.is_empty() {
-        save_cache(&validated);
-    }
-    !validated.is_empty()
-}
-
-/// ffDetectBrightness: backlight entries, then DDC/CI when they cover fewer
-/// monitors than the display server reports.
+/// ffDetectBrightness: backlight entries only (see module docs).
 fn detect() -> Vec<Brightness> {
     let mut result = Vec::new();
     detect_with_backlight(&mut result);
-    if result.len() < super::display::display_count() {
-        detect_with_ddcci(&mut result);
-    }
     result
 }
 
@@ -436,33 +179,8 @@ pub fn json(_instance: &Instance) -> JsonOutcome {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn builds_and_validates_ddc_frames() {
-        let request = super::build_get_vcp_request();
-        assert_eq!(request[..4], [0x51, 0x82, 0x01, 0x10]);
-        assert_eq!(request[4], super::ddc_checksum(0x6E, &request[..4]));
-
-        let mut response = [0u8; 12];
-        response[0] = 0x6E;
-        response[1] = 0x80 | 8;
-        response[2] = 0x02;
-        response[3] = 0x00;
-        response[4] = 0x10;
-        response[5] = 0x00;
-        response[6] = 0x02; // max = 0x0201 = 513
-        response[7] = 0x01;
-        response[8] = 0x00; // current = 0x00FE = 254
-        response[9] = 0xFE;
-        response[10] = super::ddc_checksum(0x50, &response[..10]);
-        assert!(super::validate_get_vcp_response(&response));
-
-        response[10] ^= 1;
-        assert!(!super::validate_get_vcp_response(&response));
-    }
-
-    #[test]
     fn reads_edid_model_names() {
         let mut edid = [0u8; 128];
-        // Monitor descriptor at 0x36, tag 0xFC at +3, name at +5.
         edid[0x36] = 0;
         edid[0x39] = 0xFC;
         edid[0x3B] = b'X';
@@ -474,7 +192,6 @@ mod tests {
         edid[0x41] = 0x0A;
         assert_eq!(super::edid_name(&edid), "XV271U");
 
-        // "ABC" vendor, model 0.
         let mut edid = [0u8; 128];
         edid[8] = 0x04;
         edid[9] = 0x43;
