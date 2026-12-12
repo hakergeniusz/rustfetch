@@ -1,13 +1,11 @@
-//! `zpool` module: ZFS pool state via libzfs, ported from
-//! detection/zpool/zpool.c and modules/zpool/zpool.c. libzfs.so (at most
-//! version 6) is dlopen-ed; pools are enumerated with zpool_iter and their
-//! name/health/guid/size/free/allocated/fragmentation/readonly properties
-//! queried per pool. The default value is
+//! `zpool` module: ZFS pool state, ported from
+//! detection/zpool/zpool.c and modules/zpool/zpool.c. Pools are listed
+//! with the zpool tool (name/health/guid/size/free/alloc/
+//! fragmentation/readonly); upstream dlopens libzfs instead, which has
+//! no safe-Rust binding. The default value is
 //! "used / total (used%, allocated% allocated, frag% frag) - state".
 //! Unavailable on machines without OpenZFS (the error row hides by
 //! default), so this port is exercised only structurally here.
-
-use std::ffi::{c_char, c_int, c_void};
 
 use crate::{
     instance::Instance,
@@ -16,22 +14,6 @@ use crate::{
     util,
 };
 
-type ZpoolIterFn = unsafe extern "C" fn(*mut c_void, ZpoolIterCallback, *mut c_void) -> c_int;
-type ZpoolIterCallback = unsafe extern "C" fn(zpool: *mut c_void, param: *mut c_void) -> c_int;
-type LibzfsInitFn = unsafe extern "C" fn() -> *mut c_void;
-type LibzfsFiniFn = unsafe extern "C" fn(*mut c_void);
-type ZpoolNameToPropFn = unsafe extern "C" fn(*const c_char) -> c_int;
-type ZpoolGetPropIntFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_int) -> u64;
-type ZpoolGetPropFn = unsafe extern "C" fn(
-    zpool: *mut c_void,
-    prop: c_int,
-    buf: *mut c_char,
-    len: usize,
-    source: *mut c_int,
-    literal: c_int,
-) -> c_int;
-type ZpoolCloseFn = unsafe extern "C" fn(*mut c_void);
-
 struct ZpoolItem {
     name: String,
     state: String,
@@ -39,82 +21,9 @@ struct ZpoolItem {
     used: u64,
     total: u64,
     allocated: u64,
-    /// None is the upstream -DBL_MAX: the pool reports no fragmentation.
+    /// None when the pool reports no fragmentation (upstream's -DBL_MAX).
     fragmentation: Option<f64>,
     read_only: bool,
-}
-
-/// The per-pool state the zpool_iter callback reads through.
-struct ZfsData<'a> {
-    zpool_get_prop_int: ZpoolGetPropIntFn,
-    zpool_get_prop: ZpoolGetPropFn,
-    zpool_close: ZpoolCloseFn,
-    /// Property ids from zpool_name_to_prop, in the name/health/guid/size/
-    /// free/allocated/fragmentation/readonly order.
-    props: [c_int; 8],
-    result: &'a mut Vec<ZpoolItem>,
-}
-
-/// enumZpoolCallback: one pool per call; the handle is closed here.
-unsafe extern "C" fn enum_zpool_callback(zpool: *mut c_void, param: *mut c_void) -> c_int {
-    // SAFETY: `param` points at the ZfsData this module built, and the
-    // zpool handle at every property call is the one zpool_iter passed in.
-    unsafe {
-        let data = &mut *(param as *mut ZfsData);
-        let buffer = [0u8; 1024];
-
-        let string_prop = |prop: c_int| -> String {
-            let mut source: c_int = 0;
-            // SAFETY: the buffer outlives the call and the pool handle is valid.
-            let ok = (data.zpool_get_prop)(
-                zpool,
-                prop,
-                buffer.as_ptr().cast_mut().cast(),
-                buffer.len(),
-                &mut source,
-                0,
-            ) == 0;
-            if ok {
-                let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
-                String::from_utf8_lossy(&buffer[..end]).into_owned()
-            } else {
-                "unknown".to_string()
-            }
-        };
-        let int_prop = |prop: c_int| -> u64 {
-            let mut source: c_int = 0;
-            // SAFETY: the pool handle is valid for the duration of the call.
-            (data.zpool_get_prop_int)(zpool, prop, &mut source)
-        };
-
-        let [
-            name,
-            health,
-            guid,
-            size,
-            free,
-            allocated,
-            fragmentation,
-            read_only,
-        ] = data.props;
-        let total = int_prop(size);
-        data.result.push(ZpoolItem {
-            name: string_prop(name),
-            state: string_prop(health),
-            guid: int_prop(guid),
-            total,
-            used: total.saturating_sub(int_prop(free)),
-            allocated: int_prop(allocated),
-            fragmentation: {
-                let value = int_prop(fragmentation);
-                (value != u64::MAX).then_some(value as f64)
-            },
-            read_only: int_prop(read_only) != 0,
-        });
-        // SAFETY: the pool handle is ours to close.
-        (data.zpool_close)(zpool);
-    }
-    0
 }
 
 /// ffKmodLoaded: the module name is the first word of a /proc/modules line.
@@ -125,93 +34,55 @@ fn kmod_loaded(mod_name: &str) -> bool {
     modules.lines().any(|line| line.split(' ').next() == Some(mod_name))
 }
 
-fn detect() -> Result<Vec<ZpoolItem>, &'static str> {
-    let Some(libzfs) = super::codec::load_library("zfs", 6) else {
-        return Err("dlopen(libzfs.so) failed");
-    };
-    // SAFETY: the symbols come from the dlopen-ed libzfs; their signatures
-    // are the ones in libzfs_simplified.h.
-    unsafe {
-        let Some(libzfs_init_raw) = super::codec::load_symbol(libzfs, "libzfs_init") else {
-            return Err("dlsym libzfs_init failed");
-        };
-        let libzfs_init: LibzfsInitFn = std::mem::transmute(libzfs_init_raw);
-        let handle = libzfs_init();
-        if handle.is_null() {
-            if !kmod_loaded("zfs") {
-                return Err("`zfs` kernel module is not loaded");
-            }
-            return Err("libzfs_init() failed");
+/// Parse `zpool list -Hp -o name,health,guid,size,free,alloc,fragmentation,readonly`
+/// output (tab-separated, raw numbers; fragmentation -1 means unset).
+fn parse_pool_list(text: &str) -> Vec<ZpoolItem> {
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() != 8 {
+            continue;
         }
+        let num = |i: usize| cols[i].trim().parse::<u64>().unwrap_or(0);
+        let fragmentation = cols[6].trim().parse::<i64>().ok().and_then(|v| {
+            if v < 0 { None } else { Some(v as f64) }
+        });
+        let total = num(3);
+        result.push(ZpoolItem {
+            name: cols[0].trim().to_string(),
+            state: cols[1].trim().to_string(),
+            guid: num(2),
+            total,
+            used: total.saturating_sub(num(4)),
+            allocated: num(5),
+            fragmentation,
+            read_only: cols[7].trim() == "on",
+        });
+    }
+    result
+}
 
-        let Some(fini_raw) = super::codec::load_symbol(libzfs, "libzfs_fini") else {
-            return Err("dlsym libzfs_fini failed");
-        };
-        let libzfs_fini: LibzfsFiniFn = std::mem::transmute(fini_raw);
-
-        let outcome = (|| {
-            let Some(name_to_prop_raw) = super::codec::load_symbol(libzfs, "zpool_name_to_prop")
-            else {
-                return Err("dlsym zpool_name_to_prop failed");
-            };
-            let name_to_prop: ZpoolNameToPropFn = std::mem::transmute(name_to_prop_raw);
-
-            let prop_names = [
-                "name",
-                "health",
-                "guid",
-                "size",
-                "free",
-                "allocated",
-                "fragmentation",
-                "readonly",
-            ];
-            let mut props = [0i32; 8];
-            for (index, prop_name) in prop_names.iter().enumerate() {
-                let prop_name = std::ffi::CString::new(*prop_name).unwrap_or_default();
-                let id = name_to_prop(prop_name.as_ptr());
-                if id < 0 {
-                    return Err(format!("Failed to query prop: {}", prop_names[index]).leak());
-                }
-                props[index] = id;
-            }
-
-            let Some(iter_raw) = super::codec::load_symbol(libzfs, "zpool_iter") else {
-                return Err("dlsym zpool_iter failed");
-            };
-            let zpool_iter: ZpoolIterFn = std::mem::transmute(iter_raw);
-            let Some(get_prop_int_raw) = super::codec::load_symbol(libzfs, "zpool_get_prop_int")
-            else {
-                return Err("dlsym zpool_get_prop_int failed");
-            };
-            let Some(get_prop_raw) = super::codec::load_symbol(libzfs, "zpool_get_prop") else {
-                return Err("dlsym zpool_get_prop failed");
-            };
-            let Some(close_raw) = super::codec::load_symbol(libzfs, "zpool_close") else {
-                return Err("dlsym zpool_close failed");
-            };
-
-            let mut result = Vec::new();
-            // SAFETY: the symbol signatures match libzfs_simplified.h.
-            let zpool_get_prop_int: ZpoolGetPropIntFn = std::mem::transmute(get_prop_int_raw);
-            let zpool_get_prop: ZpoolGetPropFn = std::mem::transmute(get_prop_raw);
-            let zpool_close: ZpoolCloseFn = std::mem::transmute(close_raw);
-            let mut data = ZfsData {
-                zpool_get_prop_int,
-                zpool_get_prop,
-                zpool_close,
-                props,
-                result: &mut result,
-            };
-            if zpool_iter(handle, enum_zpool_callback, &mut data as *mut ZfsData as *mut c_void) < 0
-            {
-                return Err("zpool_iter() failed");
-            }
-            Ok(result)
-        })();
-
-        libzfs_fini(handle);
-        outcome
+fn detect() -> Result<Vec<ZpoolItem>, &'static str> {
+    let output = std::process::Command::new("zpool")
+        .args([
+            "list",
+            "-Hp",
+            "-o",
+            "name,health,guid,size,free,alloc,fragmentation,readonly",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        // No zpool binary: keep upstream's dlopen error string so the
+        // hidden error row and JSON error match without OpenZFS.
+        Err(_) => Err("dlopen(libzfs.so) failed"),
+        Ok(output) if output.status.success() => Ok(parse_pool_list(&String::from_utf8_lossy(&output.stdout))),
+        Ok(_) => Err(if kmod_loaded("zfs") {
+            "libzfs_init() failed"
+        } else {
+            "`zfs` kernel module is not loaded"
+        }),
     }
 }
 
@@ -322,6 +193,18 @@ mod tests {
         assert!(found);
         let found = modules.lines().any(|line| line.split(' ').next() == Some("zfsonlinux"));
         assert!(!found);
+    }
+
+    #[test]
+    fn parses_pool_list_rows() {
+        let text = "tank\tONLINE\t1234567890\t1099511627776\t549755813888\t483183820800\t12\toff\nbad\tDEGRADED\t42\t100\t0\t50\t-1\ton\n";
+        let items = super::parse_pool_list(text);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].used, 549755813888);
+        assert_eq!(items[0].fragmentation, Some(12.0));
+        assert!(!items[0].read_only);
+        assert_eq!(items[1].fragmentation, None);
+        assert!(items[1].read_only);
     }
 
     #[test]
