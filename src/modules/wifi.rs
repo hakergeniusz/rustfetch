@@ -1,14 +1,14 @@
 //! `wifi` module: wireless interface state, ported from
 //! detection/wifi/wifi_linux.c and modules/wifi/wifi.c. Interfaces are
-//! enumerated with if_nameindex(3) and filtered on the /sys phy80211
+//! enumerated from /sys/class/net and filtered on the phy80211
 //! directory; connected state comes from an nl80211 GET_SCAN dump for the
 //! associated BSS, with GET_INTERFACE (channel width) and GET_STATION
-//! (signal, rates) follow-ups, then wireless-extension ioctls fill the
-//! gaps. The default value is "ssid - protocol - band GHz - security
+//! (signal, rates) follow-ups. The wireless-extension ioctl fallback
+//! upstream uses to fill gaps is not ported (no safe ioctl API), so some
+//! fields stay empty where only WE would fill them. The default value
+//! is "ssid - protocol - band GHz - security
 //! (signal%)" with the security derived from RSN/WPA information
 //! elements; interfaces without an SSID print their /sys operstate.
-
-use std::ffi::{CStr, c_char, c_int, c_void};
 
 use crate::{
     instance::Instance,
@@ -17,21 +17,7 @@ use crate::{
     util,
 };
 
-/// Call `ioctl(2)` with a request cast to the type the target expects.
-///
-/// glibc declares the request as `c_ulong`, while bionic (Android) declares it
-/// as `c_int`; `as _` lets the compiler pick the right type on each target.
-#[inline]
-unsafe fn portable_ioctl<T>(fd: c_int, request: libc::c_ulong, arg: *mut T) -> c_int {
-    // SAFETY: the caller guarantees `fd` and `arg` are valid for `request`.
-    unsafe { libc::ioctl(fd, request as _, arg) }
-}
-
 // ---- nl80211 / genetlink constants (linux/nl80211.h, linux/genetlink.h) ----
-
-const AF_NETLINK: c_int = 16;
-const NETLINK_GENERIC: c_int = 16;
-const SOCK_RAW_CLOEXEC: c_int = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
 
 const GENL_ID_CTRL: u16 = 16;
 const CTRL_CMD_GETFAMILY: u8 = 3;
@@ -88,21 +74,6 @@ const NL80211_RATE_INFO_8_MHZ_WIDTH: u16 = 28;
 const NL80211_RATE_INFO_16_MHZ_WIDTH: u16 = 29;
 const NL80211_RATE_INFO_UHR_MCS: u16 = 30;
 
-// ---- wireless extension constants (linux/wireless.h) ----
-
-const SIOCGIWNAME: libc::c_ulong = 0x8b01;
-const SIOCGIWFREQ: libc::c_ulong = 0x8b05;
-const SIOCGIWESSID: libc::c_ulong = 0x8b07;
-const SIOCGIWSTATS: libc::c_ulong = 0x8b1d;
-const SIOCGIWAP: libc::c_ulong = 0x8b15;
-const SIOCGIWRATE: libc::c_ulong = 0x8b20;
-const SIOCGIWENCODEEXT: libc::c_ulong = 0x8b2d;
-const IW_ESSID_MAX_SIZE: usize = 32;
-const IW_ENCODE_ALG_WEP: u16 = 1;
-const IW_ENCODE_ALG_TKIP: u16 = 2;
-const IW_ENCODE_ALG_CCMP: u16 = 3;
-const IW_ENCODE_ALG_PMK: u16 = 4;
-const IW_ENCODE_ALG_AES_CMAC: u16 = 5;
 const IFF_UP: u32 = 1;
 
 /// ffRssiToSignalQuality: linear RSSI to percent, clamped.
@@ -178,86 +149,75 @@ struct WifiItem {
 
 // ---- netlink plumbing ----
 
-/// sockaddr_nl; not in this libc version for Linux, defined per <linux/netlink.h>.
-#[repr(C)]
-struct SockaddrNl {
-    family: u16,
-    pad: u16,
-    pid: u32,
-    groups: u32,
-}
-
 struct NlContext {
-    sock_fd: c_int,
+    sock: Option<std::os::fd::OwnedFd>,
+    failed: bool,
     family_id: u16,
     port_id: u32,
     seq: u32,
 }
 
 impl NlContext {
-    const UNINITIALIZED: c_int = -1;
-    const FAILED: c_int = -2;
-
-    /// ffWifiNlInit: raw netlink socket bound to the generic family with a
-    /// 250 ms receive timeout, then the nl80211 family id query.
+    /// ffWifiNlInit: raw netlink socket bound to the generic family with
+    /// a 250 ms receive timeout (enforced via poll), then the nl80211
+    /// family id query.
     fn init(&mut self) -> bool {
-        // SAFETY: plain socket/bind/setsockopt/getsockname on PODs.
-        unsafe {
-            let fd = libc::socket(AF_NETLINK, SOCK_RAW_CLOEXEC, NETLINK_GENERIC);
-            if fd < 0 {
-                return false;
-            }
-            self.sock_fd = fd;
-
-            let addr = SockaddrNl {
-                family: AF_NETLINK as u16,
-                pad: 0,
-                pid: 0,
-                groups: 0,
-            };
-            if libc::bind(
-                fd,
-                (&addr as *const SockaddrNl).cast(),
-                std::mem::size_of_val(&addr) as u32,
-            ) < 0
-            {
-                libc::close(fd);
-                self.sock_fd = Self::UNINITIALIZED;
-                return false;
-            }
-
-            let timeout = libc::timeval {
-                tv_sec: 0,
-                tv_usec: 250_000,
-            };
-            if libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &timeout as *const libc::timeval as *const c_void,
-                std::mem::size_of_val(&timeout) as u32,
-            ) < 0
-            {
-                libc::close(fd);
-                self.sock_fd = Self::UNINITIALIZED;
-                return false;
-            }
-
-            let mut found = SockaddrNl {
-                family: 0,
-                pad: 0,
-                pid: 0,
-                groups: 0,
-            };
-            let mut found_len = std::mem::size_of_val(&found) as u32;
-            if libc::getsockname(fd, (&mut found as *mut SockaddrNl).cast(), &mut found_len) < 0 {
-                libc::close(fd);
-                self.sock_fd = Self::UNINITIALIZED;
-                return false;
-            }
-            self.port_id = found.pid;
+        use rustix::net::netlink::SocketAddrNetlink;
+        let Ok(sock) = rustix::net::socket_with(
+            rustix::net::AddressFamily::NETLINK,
+            rustix::net::SocketType::RAW,
+            rustix::net::SocketFlags::CLOEXEC,
+            Some(rustix::net::netlink::GENERIC),
+        ) else {
+            return false;
+        };
+        if rustix::net::bind(&sock, &SocketAddrNetlink::new(0, 0)).is_err() {
+            return false;
         }
+        let Ok(any) = rustix::net::getsockname(&sock) else {
+            return false;
+        };
+        let Ok(addr) = SocketAddrNetlink::try_from(any) else {
+            return false;
+        };
+        self.port_id = addr.pid();
+        self.sock = Some(sock);
         self.get_family_id()
+    }
+
+    /// The 250 ms receive timeout upstream sets via SO_RCVTIMEO.
+    fn poll_readable(&self) -> bool {
+        let Some(sock) = &self.sock else {
+            return false;
+        };
+        let mut fds = [rustix::event::PollFd::new(sock, rustix::event::PollFlags::IN)];
+        let timeout = rustix::time::Timespec { tv_sec: 0, tv_nsec: 250_000_000 };
+        rustix::event::poll(&mut fds, Some(&timeout)).is_ok_and(|n| n > 0)
+    }
+
+    fn send(&self, request: &[u8]) -> bool {
+        use rustix::net::netlink::SocketAddrNetlink;
+        let Some(sock) = &self.sock else {
+            return false;
+        };
+        rustix::net::sendto(
+            sock,
+            request,
+            rustix::net::SendFlags::empty(),
+            &SocketAddrNetlink::new(0, 0),
+        )
+        .is_ok_and(|sent| sent == request.len())
+    }
+
+    fn recv_into(&self, buffer: &mut [u8]) -> Option<usize> {
+        if !self.poll_readable() {
+            return None;
+        }
+        let sock = self.sock.as_ref()?;
+        rustix::net::recvfrom(sock, buffer, rustix::net::RecvFlags::empty())
+            .ok()
+            .map(|(received, _total, _addr)| received)
+            .filter(|n| *n > 0)
     }
 
     /// ffWifiNlGetFamilyId.
@@ -267,54 +227,25 @@ impl NlContext {
         let mut request = Vec::with_capacity(64);
         put_nlmsg(&mut request, GENL_ID_CTRL, NLM_F_REQUEST | NLM_F_ACK, seq, self.port_id);
         put_genl(&mut request, CTRL_CMD_GETFAMILY, 1);
-        put_attr(&mut request, CTRL_ATTR_FAMILY_NAME, b"nl80211\0"); // sizeof("nl80211")
+        put_attr(&mut request, CTRL_ATTR_FAMILY_NAME, b"nl80211\0");
         patch_len(&mut request);
 
-        // SAFETY: sendto/recvfrom on our own socket with sized buffers.
-        unsafe {
-            let addr = SockaddrNl {
-                family: AF_NETLINK as u16,
-                pad: 0,
-                pid: 0,
-                groups: 0,
-            };
-            if libc::sendto(
-                self.sock_fd,
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&addr as *const SockaddrNl).cast(),
-                std::mem::size_of_val(&addr) as u32,
-            ) != request.len() as isize
-            {
-                return false;
-            }
+        if !self.send(&request) {
+            return false;
         }
 
         let mut buffer = vec![0u8; 8192];
         loop {
-            // SAFETY: recvfrom into our buffer.
-            let received = unsafe {
-                libc::recvfrom(
-                    self.sock_fd,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if received < 0 {
+            let Some(received) = self.recv_into(&mut buffer) else {
                 return false;
-            }
+            };
             let mut found = false;
-            for_each_nlmsg(&buffer[..received as usize], &mut |payload, msg_type, seq| {
+            for_each_nlmsg(&buffer[..received], &mut |payload, msg_type, seq| {
                 if seq != self.seq {
                     // Stale reply still queued from an earlier exchange.
                     return None;
                 }
-                if msg_type != GENL_ID_CTRL || payload.len() < 4 || payload[0] != CTRL_CMD_NEWFAMILY
-                {
+                if msg_type != GENL_ID_CTRL || payload.len() < 4 || payload[0] != CTRL_CMD_NEWFAMILY {
                     return None;
                 }
                 for attr in each_attr(&payload[4..]) {
@@ -356,45 +287,15 @@ impl NlContext {
         }
         patch_len(&mut request);
 
-        // SAFETY: sendto/recvfrom on our own socket with sized buffers.
-        let sent = unsafe {
-            let addr = SockaddrNl {
-                family: AF_NETLINK as u16,
-                pad: 0,
-                pid: 0,
-                groups: 0,
-            };
-            libc::sendto(
-                self.sock_fd,
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&addr as *const SockaddrNl).cast(),
-                std::mem::size_of_val(&addr) as u32,
-            )
-        };
-        if sent != request.len() as isize {
+        if !self.send(&request) {
             return None;
         }
 
         let mut buffer = vec![0u8; recv_len];
         loop {
-            // SAFETY: recvfrom into our buffer.
-            let received = unsafe {
-                libc::recvfrom(
-                    self.sock_fd,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if received <= 0 {
-                return None;
-            }
+            let received = self.recv_into(&mut buffer)?;
             let mut stop = None;
-            for_each_nlmsg(&buffer[..received as usize], &mut |payload, msg_type, msg_seq| {
+            for_each_nlmsg(&buffer[..received], &mut |payload, msg_type, msg_seq| {
                 if msg_seq != seq {
                     return None;
                 }
@@ -898,13 +799,12 @@ fn fetch_station_info(ctx: &mut NlContext, item: &mut WifiItem, if_index: u32) -
 
 /// detectWithNetlink.
 fn detect_with_netlink(ctx: &mut NlContext, item: &mut WifiItem, if_index: u32) {
-    if ctx.sock_fd < 0 {
-        if ctx.sock_fd == NlContext::UNINITIALIZED {
-            if !ctx.init() {
-                ctx.sock_fd = NlContext::FAILED; // permanent failure sentinel
-                return;
-            }
-        } else {
+    if ctx.sock.is_none() {
+        if ctx.failed {
+            return;
+        }
+        if !ctx.init() {
+            ctx.failed = true; // permanent failure sentinel
             return;
         }
     }
@@ -918,459 +818,60 @@ fn detect_with_netlink(ctx: &mut NlContext, item: &mut WifiItem, if_index: u32) 
     }
 }
 
-// ---- wireless extension ioctls ----
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct IwPoint {
-    pointer: *mut c_void,
-    length: u16,
-    flags: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct IwParam {
-    value: i32,
-    fixed: u8,
-    disabled: u8,
-    flags: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct IwFreq {
-    m: i32,
-    e: u16,
-    i: u8,
-    flags: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockaddrData {
-    family: u16,
-    data: [u8; 14],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct IwQuality {
-    qual: u8,
-    level: i8,
-    noise: i8,
-    updated: u8,
-}
-
-/// iw_statistics: status u16, qual at 2, u32-aligned discard at 8, miss at 28.
-#[repr(C)]
-struct IwStatistics {
-    status: u16,
-    qual: IwQuality,
-    _pad: [u8; 2],
-    discard: [u8; 20],
-    miss: [u8; 4],
-}
-
-/// iw_encode_ext: ext_flags, tx_seq[8], rx_seq[8], sockaddr, alg, key_len.
-#[repr(C)]
-struct IwEncodeExt {
-    ext_flags: u32,
-    tx_seq: [u8; 8],
-    rx_seq: [u8; 8],
-    addr: SockaddrData,
-    alg: u16,
-    key_len: u16,
-}
-
-#[repr(C)]
-union IwreqData {
-    essid: IwPoint,
-    name: IwParam,
-    freq: IwFreq,
-    bitrate: IwParam,
-    ap_addr: SockaddrData,
-    data: IwPoint,
-    raw: [u8; 16],
-}
-
-#[repr(C)]
-struct Iwreq {
-    ifr_name: [c_char; 16],
-    u: IwreqData,
-}
-
-struct IoctlContext {
-    sock_fd: c_int,
-}
-
-impl IoctlContext {
-    const UNINITIALIZED: c_int = -1;
-    const FAILED: c_int = -2;
-
-    fn socket_or_skip(&mut self) -> Option<c_int> {
-        if self.sock_fd < 0 {
-            if self.sock_fd != Self::UNINITIALIZED {
-                return None;
-            }
-            // SAFETY: plain AF_INET datagram socket creation.
-            let sock =
-                unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-            if sock < 0 {
-                self.sock_fd = Self::FAILED;
-                return None;
-            }
-            self.sock_fd = sock;
-        }
-        Some(self.sock_fd)
-    }
-}
-
-/// One wireless ioctl round trip: build the iwreq, run the ioctl, map the
-/// result through `post`.
-fn iw_ioctl<T>(
-    fd: c_int,
-    if_name: &str,
-    request: libc::c_ulong,
-    prepare: impl FnOnce(&mut Iwreq),
-    post: impl FnOnce(&Iwreq) -> T,
-) -> Option<T> {
-    let mut iwr = Iwreq {
-        ifr_name: [0; 16],
-        u: IwreqData { raw: [0; 16] },
-    };
-    for (target, byte) in iwr.ifr_name.iter_mut().zip(if_name.as_bytes()) {
-        *target = *byte as c_char;
-    }
-    prepare(&mut iwr);
-    // SAFETY: the kernel writes into the iwreq's own union and the
-    // caller-provided external buffers during the call.
-    if unsafe { portable_ioctl(fd, request, &mut iwr as *mut Iwreq) } < 0 {
-        return None;
-    }
-    Some(post(&iwr))
-}
-
-/// detectWithIoctl: fill detection gaps with wireless-extension ioctls.
-fn detect_with_ioctl(ctx: &mut IoctlContext, item: &mut WifiItem, if_name: &str) {
-    let Some(fd) = ctx.socket_or_skip() else {
-        return;
-    };
-
-    if item.ssid.is_empty() {
-        let mut essid = [0u8; IW_ESSID_MAX_SIZE + 1];
-        let pointer = essid.as_mut_ptr().cast::<c_void>();
-        let connected = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWESSID,
-            |iwr| {
-                iwr.u.essid = IwPoint {
-                    pointer,
-                    length: (IW_ESSID_MAX_SIZE + 1) as u16,
-                    flags: 0,
-                };
-            },
-            |_| {
-                // SAFETY: the kernel wrote at most `length` bytes here.
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(pointer as *const u8, essid.len()) };
-                let len = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
-                item.ssid = String::from_utf8_lossy(&bytes[..len]).into_owned();
-                true
-            },
-        );
-        if connected == Some(true) {
-            item.status = "connected".to_string();
-        }
-    }
-
-    if item.protocol.is_empty() {
-        let protocol = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWNAME,
-            |iwr| iwr.u.raw = [0; 16],
-            |iwr| {
-                // The kernel writes the driver name string into u.name's bytes.
-                let token: &[u8] = unsafe { &iwr.u.raw };
-                let mut token: &[u8] =
-                    &token[..token.iter().position(|&b| b == 0).unwrap_or(token.len())];
-                if token.starts_with(b"IEEE ") {
-                    token = &token["IEEE ".len()..];
-                }
-                if let Some(rest) = token.strip_prefix(b"802.11") {
-                    let mut rest = rest;
-                    if rest.first() == Some(&b' ') {
-                        rest = &rest[1..];
-                    }
-                    if !rest.is_empty() {
-                        let suffix: String =
-                            rest.iter().map(|byte| byte.to_ascii_lowercase() as char).collect();
-                        return match suffix.as_str() {
-                            "n" => "802.11n (Wi-Fi 4)".to_string(),
-                            "ac" => "802.11ac (Wi-Fi 5)".to_string(),
-                            "ax" => "802.11ax (Wi-Fi 6)".to_string(),
-                            "be" => "802.11be (Wi-Fi 7)".to_string(),
-                            "bn" => "802.11bn (Wi-Fi 8)".to_string(),
-                            _ => format!("802.11{suffix}"),
-                        };
-                    }
-                }
-                String::new()
-            },
-        );
-        if let Some(protocol) = protocol {
-            item.protocol = protocol;
-        }
-    }
-
-    if item.bssid.is_empty() {
-        let bssid = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWAP,
-            |iwr| {
-                iwr.u.ap_addr = SockaddrData {
-                    family: 0,
-                    data: [0; 14],
-                }
-            },
-            |iwr| {
-                // SAFETY: reading the sockaddr the kernel wrote back.
-                let ap: SockaddrData = unsafe { iwr.u.ap_addr };
-                ap.data[..6]
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect::<Vec<_>>()
-                    .join(":")
-            },
-        );
-        if let Some(mut bssid) = bssid {
-            bssid.pop(); // ffStrbufTrimRight(&bssid, ':')
-            item.bssid = bssid;
-        }
-    }
-
-    if item.tx_rate.is_none() {
-        let tx_rate = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWRATE,
-            |iwr| {
-                iwr.u.bitrate = IwParam {
-                    value: 0,
-                    fixed: 0,
-                    disabled: 0,
-                    flags: 0,
-                }
-            },
-            |iwr| {
-                // SAFETY: reading the param the kernel wrote back.
-                let bitrate: IwParam = unsafe { iwr.u.bitrate };
-                bitrate.value
-            },
-        );
-        if let Some(value) = tx_rate.filter(|value| *value > 0) {
-            // bps => Mbps
-            item.tx_rate = Some(value as f64 / 1_000_000.0);
-        }
-    }
-
-    if item.frequency == 0 && item.channel == 0 {
-        let freq = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWFREQ,
-            |iwr| {
-                iwr.u.freq = IwFreq {
-                    m: 0,
-                    e: 0,
-                    i: 0,
-                    flags: 0,
-                }
-            },
-            |iwr| {
-                // SAFETY: reading the freq the kernel wrote back.
-                let freq: IwFreq = unsafe { iwr.u.freq };
-                freq
-            },
-        );
-        if let Some(freq) = freq {
-            if freq.e == 0 && freq.m <= 1000 {
-                // The kernel may return the direct channel number.
-                item.channel = freq.m as u16;
-            } else {
-                // Normalize the exponent to 10^6 (MHz).
-                let (mut m, mut e) = (freq.m, freq.e);
-                while e < 6 {
-                    m /= 10;
-                    e += 1;
-                }
-                while e > 6 {
-                    m *= 10;
-                    e -= 1;
-                }
-                item.frequency = m as u16;
-                item.channel = freq_to_channel(item.frequency);
-            }
-        }
-    }
-
-    if item.signal_quality.is_none() {
-        let mut stats = IwStatistics {
-            status: 0,
-            qual: IwQuality {
-                qual: 0,
-                level: 0,
-                noise: 0,
-                updated: 0,
-            },
-            _pad: [0; 2],
-            discard: [0; 20],
-            miss: [0; 4],
-        };
-        let pointer = (&mut stats as *mut IwStatistics).cast::<c_void>();
-        let quality = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWSTATS,
-            |iwr| {
-                iwr.u.data = IwPoint {
-                    pointer,
-                    length: std::mem::size_of::<IwStatistics>() as u16,
-                    flags: 0,
-                };
-            },
-            |_| {
-                let level = stats.qual.level as i32;
-                if level >= -50 {
-                    100.0
-                } else if level <= -100 {
-                    0.0
-                } else {
-                    ((level + 100) * 2) as f64
-                }
-            },
-        );
-        if let Some(quality) = quality {
-            item.signal_quality = Some(quality);
-        }
-    }
-
-    if item.security.is_empty() {
-        let mut ext = IwEncodeExt {
-            ext_flags: 0,
-            tx_seq: [0; 8],
-            rx_seq: [0; 8],
-            addr: SockaddrData {
-                family: 0,
-                data: [0; 14],
-            },
-            alg: 0,
-            key_len: 0,
-        };
-        let pointer = (&mut ext as *mut IwEncodeExt).cast::<c_void>();
-        let security = iw_ioctl(
-            fd,
-            if_name,
-            SIOCGIWENCODEEXT,
-            |iwr| {
-                iwr.u.data = IwPoint {
-                    pointer,
-                    length: std::mem::size_of::<IwEncodeExt>() as u16,
-                    flags: 0,
-                };
-            },
-            |_| ext.alg,
-        );
-        if let Some(alg) = security {
-            item.security = match alg {
-                IW_ENCODE_ALG_WEP => "WEP".to_string(),
-                IW_ENCODE_ALG_TKIP => "TKIP".to_string(),
-                IW_ENCODE_ALG_CCMP => "CCMP".to_string(),
-                IW_ENCODE_ALG_PMK => "PMK".to_string(),
-                IW_ENCODE_ALG_AES_CMAC => "CMAC".to_string(),
-                other => format!("Unknown ({other})"),
-            };
-        }
-    }
-}
-
 // ---- assembly ----
 
 /// ffDetectWifi.
 fn detect() -> Vec<WifiItem> {
     let mut result = Vec::new();
 
-    // SAFETY: if_nameindex returns a null-terminated list freed below.
-    let infs = unsafe { libc::if_nameindex() };
-    if infs.is_null() {
-        return result;
+    // Interface enumeration from /sys/class/net (ifindex order, like
+    // if_nameindex), filtered on the phy80211 directory below.
+    let mut ifaces: Vec<(u32, String)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let if_name = entry.file_name().to_string_lossy().into_owned();
+            let if_index = util::read_trimmed_in(&entry.path(), "ifindex")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            ifaces.push((if_index, if_name));
+        }
     }
+    ifaces.sort_by_key(|(index, _)| *index);
 
-    let mut nl = NlContext {
-        sock_fd: NlContext::UNINITIALIZED,
-        family_id: 0,
-        port_id: 0,
-        seq: 0,
-    };
-    let mut ic = IoctlContext {
-        sock_fd: IoctlContext::UNINITIALIZED,
-    };
+    let mut nl = NlContext { sock: None, failed: false, family_id: 0, port_id: 0, seq: 0 };
 
-    unsafe {
-        let mut cursor = infs;
-        while (*cursor).if_index != 0 || !(*cursor).if_name.is_null() {
-            let if_index = (*cursor).if_index;
-            let if_name = CStr::from_ptr((*cursor).if_name).to_string_lossy().into_owned();
-
-            // Not a wifi interface (no phy80211 directory).
-            if !std::path::Path::new(&format!("/sys/class/net/{if_name}/phy80211")).is_dir() {
-                cursor = cursor.add(1);
-                continue;
-            }
-
-            let mut item =
-                WifiItem { inf_description: if_name.clone(), ..WifiItem::default() };
-
-            match util::read_file(&format!("/sys/class/net/{if_name}/operstate")) {
-                Some(state) if !state.is_empty() && state.as_bytes()[0] == b'u' => {
-                    item.inf_status = "up".to_string();
-                    detect_with_netlink(&mut nl, &mut item, if_index);
-                    detect_with_ioctl(&mut ic, &mut item, &if_name);
-                },
-                Some(state) if !state.is_empty() => {
-                    item.status = "disconnected".to_string();
-                    match util::read_file(&format!("/sys/class/net/{if_name}/flags")) {
-                        Some(flags) => {
-                            // /sys flags are hexadecimal.
-                            let value =
-                                u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-                                    .unwrap_or(0);
-                            item.inf_status =
-                                if value & IFF_UP != 0 { "up" } else { "down" }.to_string();
-                        },
-                        None => item.inf_status = "unknown".to_string(),
-                    }
-                },
-                _ => {
-                    item.inf_status = "unknown".to_string();
-                    item.status = "disconnected".to_string();
-                },
-            }
-
-            result.push(item);
-            cursor = cursor.add(1);
+    for (if_index, if_name) in ifaces {
+        // Not a wifi interface (no phy80211 directory).
+        if !std::path::Path::new(&format!("/sys/class/net/{if_name}/phy80211")).is_dir() {
+            continue;
         }
 
-        libc::if_freenameindex(infs);
-        if nl.sock_fd >= 0 {
-            libc::close(nl.sock_fd);
+        let mut item = WifiItem { inf_description: if_name.clone(), ..WifiItem::default() };
+
+        match util::read_file(&format!("/sys/class/net/{if_name}/operstate")) {
+            Some(state) if !state.is_empty() && state.as_bytes()[0] == b'u' => {
+                item.inf_status = "up".to_string();
+                detect_with_netlink(&mut nl, &mut item, if_index);
+            },
+            Some(state) if !state.is_empty() => {
+                item.status = "disconnected".to_string();
+                match util::read_file(&format!("/sys/class/net/{if_name}/flags")) {
+                    Some(flags) => {
+                        // /sys flags are hexadecimal.
+                        let value = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
+                            .unwrap_or(0);
+                        item.inf_status = if value & IFF_UP != 0 { "up" } else { "down" }.to_string();
+                    },
+                    None => item.inf_status = "unknown".to_string(),
+                }
+            },
+            _ => {
+                item.inf_status = "unknown".to_string();
+                item.status = "disconnected".to_string();
+            },
         }
-        if ic.sock_fd >= 0 {
-            libc::close(ic.sock_fd);
-        }
+
+        result.push(item);
     }
 
     result
