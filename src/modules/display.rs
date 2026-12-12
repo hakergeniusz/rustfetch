@@ -462,12 +462,6 @@ fn rows_from_edid(instance: &Instance, edids: &[(String, Edid)]) -> Vec<Row> {
     rows
 }
 
-/// The number of displays the display server reports; the brightness module
-/// uses it to decide whether DDC/CI probing is worth it.
-pub(crate) fn display_count() -> usize {
-    mutter_displays().map_or(0, |displays| displays.len())
-}
-
 pub fn run(instance: &Instance) -> Vec<Row> {
     if crate::parity::enabled()
         && let Some(displays) = drm_sysfs_displays()

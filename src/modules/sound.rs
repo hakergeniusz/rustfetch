@@ -1,38 +1,17 @@
 //! `sound` module: output devices and their volume, ported from
 //! detection/sound/sound_linux.c and modules/sound/sound.c. The sound
-//! server (PulseAudio; PipeWire speaks its protocol too) is asked first
-//! over its native protocol on the unix socket — a 20 byte big-endian
-//! frame header followed by tagstruct payloads, AUTH with SCM_CREDENTIALS
-//! — and when no server answers the cards are read from ALSA instead,
-//! via the kernel control interface ioctls on /dev/snd/controlC*. The
-//! default reports the server's main sink as "name (volume%)".
-
-use std::ffi::c_void;
+//! server (PulseAudio; PipeWire speaks its protocol too) is asked over
+//! its native protocol on the unix socket — a 20 byte big-endian frame
+//! header followed by tagstruct payloads, AUTH with SCM_CREDENTIALS.
+//! Upstream's ALSA kernel-ioctl fallback for serverless systems is not
+//! ported (no safe ioctl API). The default reports the server's main
+//! sink as "name (volume%)".
 
 use crate::{
     instance::Instance,
     json::{Json, JsonOutcome},
     modules::Row,
-    util,
 };
-
-/// Call `ioctl(2)` with a request cast to the type the target expects.
-///
-/// glibc declares the request as `c_ulong`, while bionic (Android) declares it
-/// as `c_int`; `as _` lets the compiler pick the right type on each target.
-#[inline]
-unsafe fn portable_ioctl<T>(fd: libc::c_int, request: libc::c_ulong, arg: *mut T) -> libc::c_int {
-    // SAFETY: the caller guarantees `fd` and `arg` are valid for `request`.
-    unsafe { libc::ioctl(fd, request as _, arg) }
-}
-
-/// Read the thread-local errno value without glibc's `__errno_location`,
-/// which is unavailable on Android/bionic. Equivalent to dereferencing
-/// `__errno_location()` on Linux.
-#[inline]
-fn errno() -> libc::c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
 
 const VOLUME_UNKNOWN: u8 = 255;
 
@@ -88,7 +67,6 @@ const PA_CHANNELS_MAX: u8 = 32;
 const PA_VOLUME_NORM: u32 = 0x10000;
 const PA_PORT_AVAILABLE_NO: u32 = 2;
 const PA_RECV_TIMEOUT_MS: u64 = 2000;
-const MSG_NOSIGNAL: i32 = 0x4000;
 
 struct PulseSinkInfo {
     /// The sink's own name, reported as the device identifier.
@@ -320,98 +298,77 @@ impl<'a> Reader<'a> {
 // transport
 // ---------------------------------------------------------------------------
 
-fn write_all(fd: i32, mut data: &[u8]) -> bool {
-    // SAFETY: send(2) on our own connected socket.
-    while !data.is_empty() {
-        let written = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), MSG_NOSIGNAL) };
-        if written < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            return false;
-        }
-        data = &data[written as usize..];
-    }
-    true
+/// One connected PulseAudio transport socket (unix or TCP).
+enum Conn {
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(std::net::TcpStream),
 }
 
-fn read_all(fd: i32, mut data: &mut [u8]) -> bool {
-    // SAFETY: recv(2) on our own connected socket.
-    while !data.is_empty() {
-        let received = unsafe { libc::recv(fd, data.as_mut_ptr().cast(), data.len(), 0) };
-        if received < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            return false;
+impl Conn {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        match self {
+            Conn::Unix(stream) => stream.as_fd(),
+            Conn::Tcp(stream) => stream.as_fd(),
         }
-        if received == 0 {
-            // The server closed the connection.
-            return false;
-        }
-        data = &mut data[received as usize..];
     }
-    true
-}
 
-fn apply_receive_timeout(fd: i32) {
-    // SAFETY: plain setsockopt.
-    unsafe {
-        let timeout = libc::timeval {
-            // time_t is 64-bit on LP64 but 32-bit on ILP32 targets, and
-            // `suseconds_t` is i32 on some BSDs. `as _` picks the field type.
-            tv_sec: (PA_RECV_TIMEOUT_MS / 1000) as _,
-            tv_usec: ((PA_RECV_TIMEOUT_MS % 1000) * 1000) as _,
-        };
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            &timeout as *const libc::timeval as *const c_void,
-            std::mem::size_of::<libc::timeval>() as _,
-        );
+    fn write_once(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        use std::io::Write;
+        match self {
+            Conn::Unix(stream) => stream.write(data),
+            Conn::Tcp(stream) => stream.write(data),
+        }
+    }
+
+    fn read_once(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Read;
+        match self {
+            Conn::Unix(stream) => stream.read(data),
+            Conn::Tcp(stream) => stream.read(data),
+        }
+    }
+
+    fn write_all(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            match self.write_once(data) {
+                Ok(0) => return false,
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn read_all(&mut self, mut data: &mut [u8]) -> bool {
+        while !data.is_empty() {
+            match self.read_once(data) {
+                Ok(0) => return false,
+                Ok(n) => data = &mut data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
     }
 }
 
 /// connect(2) to a unix socket at `path`.
-fn connect_unix_socket(path: &str) -> i32 {
-    // Build the address from a zeroed template instead of a struct literal:
-    // BSD sockaddr_un has an extra `sun_len` field and a shorter `sun_path`
-    // than Linux. Zeroing keeps the Linux bytes identical (family at 0..2,
-    // path at 2..110) while type-checking everywhere.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if path.len() >= address.sun_path.len() {
-        return -1;
-    }
-    address.sun_family = libc::AF_UNIX as _;
-    for (target, byte) in address.sun_path.iter_mut().zip(path.as_bytes()) {
-        *target = *byte as libc::c_char;
-    }
-    // SAFETY: socket/connect/close on POD buffers.
-    unsafe {
-        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-        if fd < 0 {
-            return -1;
-        }
-        let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
-        if libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length as _) < 0 {
-            libc::close(fd);
-            return -1;
-        }
-        apply_receive_timeout(fd);
-        fd
-    }
+fn connect_unix_socket(path: &str) -> Option<Conn> {
+    let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(PA_RECV_TIMEOUT_MS)));
+    Some(Conn::Unix(stream))
 }
 
 /// connect(2) to a TCP socket resolved from "host", "host:port" or
 /// "[host]:port".
-fn connect_tcp_socket(address: &str, family: i32) -> i32 {
+fn connect_tcp_socket(address: &str, family: i32) -> Option<Conn> {
+    use std::net::ToSocketAddrs;
     let host;
     let mut port = "";
     if let Some(rest) = address.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return -1;
-        };
+        let end = rest.find(']')?;
         host = &rest[..end];
         if rest[end + 1..].starts_with(':') {
             port = &rest[end + 2..];
@@ -426,52 +383,27 @@ fn connect_tcp_socket(address: &str, family: i32) -> i32 {
         host = address;
     }
     let host = if host.is_empty() { "localhost" } else { host };
-    let port = if port.is_empty() { "4713" } else { port };
+    let port: u16 = if port.is_empty() { 4713 } else { port.parse().ok()? };
 
-    // SAFETY: getaddrinfo/socket/connect/freeaddrinfo on C strings.
-    unsafe {
-        let mut hints: libc::addrinfo = std::mem::zeroed();
-        hints.ai_family = family;
-        hints.ai_socktype = libc::SOCK_STREAM;
-        let c_host = match std::ffi::CString::new(host) {
-            Ok(host) => host,
-            Err(_) => return -1,
-        };
-        let c_port = match std::ffi::CString::new(port) {
-            Ok(port) => port,
-            Err(_) => return -1,
-        };
-        let mut result: *mut libc::addrinfo = std::ptr::null_mut();
-        if libc::getaddrinfo(c_host.as_ptr(), c_port.as_ptr(), &hints, &mut result) != 0 {
-            return -1;
+    let addrs = (host, port).to_socket_addrs().ok()?;
+    for addr in addrs {
+        let family_ok = family == libc::AF_UNSPEC
+            || (family == libc::AF_INET && addr.is_ipv4())
+            || (family == libc::AF_INET6 && addr.is_ipv6());
+        if !family_ok {
+            continue;
         }
-
-        let mut fd = -1;
-        let mut entry = result;
-        while !entry.is_null() {
-            let info = &*entry;
-            fd = libc::socket(info.ai_family, info.ai_socktype, info.ai_protocol);
-            if fd >= 0 && libc::connect(fd, info.ai_addr, info.ai_addrlen) == 0 {
-                break;
-            }
-            if fd >= 0 {
-                libc::close(fd);
-            }
-            fd = -1;
-            entry = (*entry).ai_next;
+        if let Ok(stream) = std::net::TcpStream::connect(addr) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(PA_RECV_TIMEOUT_MS)));
+            return Some(Conn::Tcp(stream));
         }
-        libc::freeaddrinfo(result);
-
-        if fd >= 0 {
-            apply_receive_timeout(fd);
-        }
-        fd
     }
+    None
 }
 
 /// $PULSE_SERVER overrides the whole address and accepts "unix:", "tcp:",
 /// "tcp4:" and "tcp6:" prefixes as well as a plain socket path.
-fn connect_server(server: &str, default_socket_path: &str) -> i32 {
+fn connect_server(server: &str, default_socket_path: &str) -> Option<Conn> {
     if let Some(path) = server.strip_prefix("unix:") {
         return connect_unix_socket(if path.is_empty() {
             default_socket_path
@@ -543,65 +475,50 @@ fn get_cookie() -> [u8; PA_COOKIE_LENGTH] {
 /// packet it read before AUTH; they must ride on the whole frame, not a
 /// separate write.
 ///
-/// Linux/bionic only: BSD `ucred`/`SCM_CREDENTIALS` have different layouts and
+/// Linux/bionic only: BSD ucred/SCM_CREDENTIALS have different layouts and
 /// message types, so non-Linux targets send the frame without credentials.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn send_with_credentials(fd: i32, data: &[u8]) -> bool {
-    // SAFETY: sendmsg with a SCM_CREDENTIALS cmsg built from our own ids.
-    unsafe {
-        let iov = libc::iovec {
-            iov_base: data.as_ptr() as *mut c_void,
-            iov_len: data.len(),
-        };
-        // Exactly CMSG_SPACE(sizeof(ucred)): the kernel walks the control
-        // buffer as a cmsg chain, so trailing slack would parse as a
-        // malformed second header (EINVAL).
-        const CREDENTIALS_SPACE: usize = unsafe {
-        libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as libc::c_uint)
-    } as usize;
-        let mut control = [0u8; CREDENTIALS_SPACE];
-        let mut message: libc::msghdr = std::mem::zeroed();
-        message.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = std::mem::size_of_val(&control);
-
-        let cmsg = &mut *(libc::CMSG_FIRSTHDR(&message) as *mut libc::cmsghdr);
-        cmsg.cmsg_level = libc::SOL_SOCKET;
-        cmsg.cmsg_type = libc::SCM_CREDENTIALS;
-        cmsg.cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as usize;
-        let ucred = libc::ucred {
-            pid: libc::getpid(),
-            uid: libc::getuid(),
-            gid: libc::getgid(),
-        };
-        libc::memcpy(
-            libc::CMSG_DATA(cmsg).cast(),
-            &ucred as *const libc::ucred as *const c_void,
-            std::mem::size_of::<libc::ucred>(),
-        );
-
-        let mut sent;
-        loop {
-            sent = libc::sendmsg(fd, &message, MSG_NOSIGNAL);
-            if sent >= 0 || errno() != libc::EINTR {
-                break;
-            }
-        }
-        if sent < 0 {
-            return false;
-        }
-        write_all(fd, &data[sent as usize..]) // the remainder carries no credentials
+fn send_with_credentials(conn: &mut Conn, data: &[u8]) -> bool {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
+    let cred = rustix::net::UCred {
+        pid: rustix::process::getpid(),
+        uid: rustix::process::getuid(),
+        gid: rustix::process::getgid(),
+    };
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(SendAncillaryMessage::ScmCredentials(cred)) {
+        return conn.write_all(data);
     }
+    let mut sent = 0usize;
+    loop {
+        match rustix::net::sendmsg(
+            conn.as_fd(),
+            &[std::io::IoSlice::new(&data[sent..])],
+            &mut control,
+            rustix::net::SendFlags::NOSIGNAL,
+        ) {
+            Ok(n) => {
+                sent += n;
+                break;
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if sent == data.len() {
+        return true;
+    }
+    conn.write_all(&data[sent..]) // the remainder carries no credentials
 }
 
 /// Non-Linux compile-coverage fallback: no SCM_CREDENTIALS support here.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn send_with_credentials(fd: i32, data: &[u8]) -> bool {
-    write_all(fd, data)
+fn send_with_credentials(conn: &mut Conn, data: &[u8]) -> bool {
+    conn.write_all(data)
 }
 
-fn send_frame(conn_fd: i32, payload: &[u8], with_credentials: bool) -> bool {
+fn send_frame(conn: &mut Conn, payload: &[u8], with_credentials: bool) -> bool {
     let mut frame = vec![0u8; PA_FRAME_HEADER_SIZE + payload.len()];
     frame[..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     frame[4..8].fill(0xff); // channel: control packet
@@ -609,14 +526,14 @@ fn send_frame(conn_fd: i32, payload: &[u8], with_credentials: bool) -> bool {
     frame[PA_FRAME_HEADER_SIZE..].copy_from_slice(payload);
 
     if with_credentials {
-        send_with_credentials(conn_fd, &frame)
+        send_with_credentials(conn, &frame)
     } else {
-        write_all(conn_fd, &frame)
+        conn.write_all(&frame)
     }
 }
 
 struct PulseConn {
-    fd: i32,
+    conn: Conn,
     version: u32,
     next_tag: u32,
     frame: Vec<u8>,
@@ -625,7 +542,7 @@ struct PulseConn {
 impl PulseConn {
     fn recv_frame(&mut self) -> bool {
         let mut header = [0u8; PA_FRAME_HEADER_SIZE];
-        if !read_all(self.fd, &mut header) {
+        if !self.conn.read_all(&mut header) {
             return false;
         }
         let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
@@ -633,7 +550,7 @@ impl PulseConn {
             return false;
         }
         self.frame.resize(length, 0);
-        read_all(self.fd, &mut self.frame)
+        self.conn.read_all(&mut self.frame)
     }
 
     /// Waits for the reply to `tag`; on success returns the payload offset
@@ -689,7 +606,7 @@ fn handshake(conn: &mut PulseConn) -> Result<(String, String), &'static str> {
         put_tag_u32(&mut payload, PA_VERSION); // no SHM / MEMFD flags
         put_tag_arbitrary(&mut payload, &get_cookie());
 
-        if !send_frame(conn.fd, &payload, true) {
+        if !send_frame(&mut conn.conn, &payload, true) {
             return Err("Failed to send the pulseaudio AUTH request");
         }
         let offset = conn.recv_reply(tag)?;
@@ -715,7 +632,7 @@ fn handshake(conn: &mut PulseConn) -> Result<(String, String), &'static str> {
         } else {
             put_tag_string(&mut payload, Some("fastfetch"));
         }
-        if !send_frame(conn.fd, &payload, false) {
+        if !send_frame(&mut conn.conn, &payload, false) {
             return Err("Failed to send the pulseaudio SET_CLIENT_NAME request");
         }
         conn.recv_reply(tag)?;
@@ -726,7 +643,7 @@ fn handshake(conn: &mut PulseConn) -> Result<(String, String), &'static str> {
     let mut payload = Vec::new();
     put_tag_u32(&mut payload, PA_COMMAND_GET_SERVER_INFO);
     put_tag_u32(&mut payload, tag);
-    if !send_frame(conn.fd, &payload, false) {
+    if !send_frame(&mut conn.conn, &payload, false) {
         return Err("Failed to send the pulseaudio GET_SERVER_INFO request");
     }
     let offset = conn.recv_reply(tag)?;
@@ -944,7 +861,7 @@ fn fetch_sink_list(
     let mut payload = Vec::new();
     put_tag_u32(&mut payload, PA_COMMAND_GET_SINK_INFO_LIST);
     put_tag_u32(&mut payload, tag);
-    if !send_frame(conn.fd, &payload, false) {
+    if !send_frame(&mut conn.conn, &payload, false) {
         return Err("Failed to send the pulseaudio GET_SINK_INFO_LIST request");
     }
     let offset = conn.recv_reply(tag)?;
@@ -971,547 +888,48 @@ fn fetch_sink_list(
 }
 
 // ---------------------------------------------------------------------------
-// the hardware: ALSA
-// ---------------------------------------------------------------------------
-
-// The request numbers are _IOWR-style and carry the struct sizes of the
-// kernel uapi on x86_64; a layout mismatch is refused as an unknown ioctl.
-const SNDRV_CTL_IOCTL_ELEM_LIST: libc::c_ulong = 0xc0505510;
-const SNDRV_CTL_IOCTL_ELEM_INFO: libc::c_ulong = 0xc1105511;
-const SNDRV_CTL_IOCTL_ELEM_READ: libc::c_ulong = 0xc4c85512;
-
-const SNDRV_CTL_ELEM_IFACE_MIXER: u32 = 2;
-const SNDRV_CTL_ELEM_TYPE_BOOLEAN: u32 = 1;
-const SNDRV_CTL_ELEM_TYPE_INTEGER: u32 = 2;
-const SNDRV_CTL_ELEM_TYPE_INTEGER64: u32 = 6;
-const SNDRV_CTL_ELEM_ID_NAME_MAXLEN: usize = 44;
-const ALSA_ID_BATCH: usize = 64;
-const ALSA_PRIORITY_NONE: u32 = u32::MAX;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SndCtlElemId {
-    numid: u32,
-    iface: u32,
-    device: u32,
-    subdevice: u32,
-    name: [u8; SNDRV_CTL_ELEM_ID_NAME_MAXLEN],
-    index: u32,
-}
-
-#[repr(C)]
-struct SndCtlElemList {
-    offset: u32,
-    space: u32,
-    used: u32,
-    count: u32,
-    pids: *mut SndCtlElemId,
-    reserved: [u8; 56],
-}
-
-#[repr(C)]
-struct SndCtlElemInfoValue {
-    integer: [i64; 3], // min, max, step
-}
-
-#[repr(C)]
-struct SndCtlElemInfo {
-    id: SndCtlElemId,
-    elem_type: u32,
-    _pad: [u8; 4],
-    count: u32,
-    owner: i32,
-    value: SndCtlElemInfoValue,
-    reserved: [u8; 168],
-}
-
-#[repr(C)]
-union SndCtlElemValueUnion {
-    integer: [i32; 128],
-    integer64: [i64; 64],
-}
-
-#[repr(C)]
-struct SndCtlElemValue {
-    id: SndCtlElemId,
-    _pad: [u8; 8],
-    value: SndCtlElemValueUnion,
-    reserved: [u8; 640],
-}
-
-/// The ALSA suffixes libasound's simple mixer layer carries, longest first;
-/// a suffix must be the whole name or the start of a word in it.
-const ALSA_SUFFIXES: &[(&str, bool, bool)] = &[
-    // (suffix, isSwitch, playback)
-    ("Playback Volume", false, true),
-    ("Playback Switch", true, true),
-    ("Playback Enum", false, false),
-    ("Playback Route", false, false),
-    ("Capture Volume", false, false),
-    ("Capture Switch", false, false),
-    ("Capture Enum", false, false),
-    ("Capture Route", false, false),
-    ("Volume", false, true),
-    ("Switch", true, true),
-    ("Enum", false, false),
-    ("Route", false, false),
-];
-
-/// The control a desktop mixer would show the main slider for.
-const ALSA_MAIN_CONTROLS: &[&str] = &[
-    "Master",
-    "Master Mono",
-    "PCM",
-    "Speaker",
-    "Headphone",
-    "Headphones",
-    "Front",
-];
-
-/// Whether the control name is that of a playback volume or switch, and
-/// how much of it the suffix takes up.
-fn strip_alsa_name_suffix(name: &[u8]) -> Option<(bool, usize)> {
-    // (isSwitch, baseLength)
-    let length = name.len();
-    for (suffix, is_switch, playback) in ALSA_SUFFIXES {
-        let suffix = suffix.as_bytes();
-        let suffix_length = suffix.len();
-        if length < suffix_length || !name.ends_with(suffix) {
-            continue;
-        }
-        // A suffix is a word of the name: either all of it, or preceded by
-        // a space — "Capture Volume" ends in " Volume" and is not one.
-        if length > suffix_length && name[length - suffix_length - 1] != b' ' {
-            continue;
-        }
-        if !*playback {
-            return None; // a capture or routing control is not the output
-        }
-        // The separating space belongs to neither part.
-        let mut base = length - suffix_length;
-        while base > 0 && name[base - 1] == b' ' {
-            base -= 1;
-        }
-        return Some((*is_switch, base));
-    }
-    None
-}
-
-/// The rank of a control's base name, or ALSA_PRIORITY_NONE.
-fn get_alsa_control_priority(name: &[u8], base_length: usize) -> u32 {
-    for (index, main) in ALSA_MAIN_CONTROLS.iter().enumerate() {
-        if main.len() == base_length && &name[..base_length] == main.as_bytes() {
-            return index as u32;
-        }
-    }
-    ALSA_PRIORITY_NONE
-}
-
-/// Walks the mixer controls of one card in ELEM_LIST batches.
-struct AlsaControls {
-    fd: i32,
-    offset: u32,
-    index: usize,
-    batch: usize,
-    done: bool,
-    ids: Vec<SndCtlElemId>,
-}
-
-impl AlsaControls {
-    fn new(fd: i32) -> Self {
-        Self {
-            fd,
-            offset: 0,
-            index: 0,
-            batch: 0,
-            done: false,
-            ids: Vec::new(),
-        }
-    }
-
-    /// The next mixer control of the card, or None at the end.
-    fn next(&mut self) -> Option<SndCtlElemId> {
-        loop {
-            if self.index < self.batch {
-                let id = self.ids[self.index];
-                self.index += 1;
-                if id.iface != SNDRV_CTL_ELEM_IFACE_MIXER {
-                    continue;
-                }
-                return Some(id);
-            }
-            if self.done {
-                return None;
-            }
-
-            let mut ids = vec![
-                SndCtlElemId {
-                    numid: 0,
-                    iface: 0,
-                    device: 0,
-                    subdevice: 0,
-                    name: [0; SNDRV_CTL_ELEM_ID_NAME_MAXLEN],
-                    index: 0,
-                };
-                ALSA_ID_BATCH
-            ];
-            let mut list = SndCtlElemList {
-                offset: self.offset,
-                space: ALSA_ID_BATCH as u32,
-                used: 0,
-                count: 0,
-                pids: ids.as_mut_ptr(),
-                reserved: [0; 56],
-            };
-            // SAFETY: the ioctl fills our own id array.
-            if unsafe { portable_ioctl(self.fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut list as *mut _) } < 0 {
-                self.done = true;
-                return None;
-            }
-            self.offset += list.used;
-            self.ids = ids;
-            self.index = 0;
-            self.batch = list.used as usize;
-            if list.used == 0 {
-                self.done = true;
-                return None;
-            }
-        }
-    }
-}
-
-/// A card's volume control and its name without the suffix.
-struct AlsaVolume {
-    id: SndCtlElemId,
-    base: Vec<u8>,
-}
-
-fn id_name(id: &SndCtlElemId) -> &[u8] {
-    let length = id
-        .name
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(SNDRV_CTL_ELEM_ID_NAME_MAXLEN);
-    &id.name[..length]
-}
-
-/// findAlsaVolume: the card's playback volume control.
-fn find_alsa_volume(controls: &mut AlsaControls) -> Option<AlsaVolume> {
-    let mut priority = ALSA_PRIORITY_NONE;
-    let mut found: Option<AlsaVolume> = None;
-    while let Some(id) = controls.next() {
-        let name = id_name(&id);
-        let Some((is_switch, base_length)) = strip_alsa_name_suffix(name) else {
-            continue;
-        };
-        if is_switch {
-            continue;
-        }
-        let candidate = get_alsa_control_priority(name, base_length);
-        if found.is_some() && candidate >= priority {
-            // A control the list knows beats one it does not, and the first
-            // of a rank wins.
-            continue;
-        }
-        priority = candidate;
-        found = Some(AlsaVolume {
-            id,
-            base: name[..base_length].to_vec(),
-        });
-    }
-    found
-}
-
-/// findAlsaSwitch: the switch belonging to the volume control — same base
-/// name, same index, same device.
-fn find_alsa_switch(controls: &mut AlsaControls, volume: &AlsaVolume) -> Option<SndCtlElemId> {
-    while let Some(id) = controls.next() {
-        if id.index != volume.id.index
-            || id.device != volume.id.device
-            || id.subdevice != volume.id.subdevice
-        {
-            continue;
-        }
-        let name = id_name(&id);
-        let Some((is_switch, base_length)) = strip_alsa_name_suffix(name) else {
-            continue;
-        };
-        if !is_switch {
-            continue;
-        }
-        if base_length != volume.base.len() || &name[..base_length] != volume.base.as_slice() {
-            continue;
-        }
-        return Some(id);
-    }
-    None
-}
-
-/// findAlsaPlaybackSwitch: the output of a card with no volume control
-/// (HDMI/DP cards with just an "IEC958 Playback Switch").
-fn find_alsa_playback_switch(controls: &mut AlsaControls) -> Option<AlsaVolume> {
-    while let Some(id) = controls.next() {
-        let name = id_name(&id);
-        let Some((is_switch, base_length)) = strip_alsa_name_suffix(name) else {
-            continue;
-        };
-        if !is_switch {
-            continue;
-        }
-        return Some(AlsaVolume {
-            id,
-            base: name[..base_length].to_vec(),
-        });
-    }
-    None
-}
-
-/// One value of a control on the control's own scale.
-struct AlsaValue {
-    value: i64,
-    minimum: i64,
-    maximum: i64,
-}
-
-fn read_alsa_value(fd: i32, id: &SndCtlElemId) -> Option<AlsaValue> {
-    let mut info = SndCtlElemInfo {
-        id: *id,
-        elem_type: 0,
-        _pad: [0; 4],
-        count: 0,
-        owner: 0,
-        value: SndCtlElemInfoValue { integer: [0; 3] },
-        reserved: [0; 168],
-    };
-    // SAFETY: the ioctl fills our own struct.
-    if unsafe { portable_ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut info as *mut _) } < 0 {
-        return None;
-    }
-    let mut value = SndCtlElemValue {
-        id: *id,
-        _pad: [0; 8],
-        value: SndCtlElemValueUnion { integer: [0; 128] },
-        reserved: [0; 640],
-    };
-    // SAFETY: the ioctl fills our own struct.
-    if unsafe { portable_ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut value as *mut _) } < 0 {
-        return None;
-    }
-
-    // Only the first channel is read, like the PulseAudio backend.
-    unsafe {
-        if info.elem_type == SNDRV_CTL_ELEM_TYPE_INTEGER64 {
-            return Some(AlsaValue {
-                value: value.value.integer64[0],
-                minimum: info.value.integer[0],
-                maximum: info.value.integer[1],
-            });
-        }
-        if info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER
-            && info.elem_type != SNDRV_CTL_ELEM_TYPE_BOOLEAN
-        {
-            return None;
-        }
-        Some(AlsaValue {
-            value: i64::from(value.value.integer[0]),
-            minimum: info.value.integer[0],
-            maximum: info.value.integer[1],
-        })
-    }
-}
-
-/// The control's own scale as a percentage — what amixer prints as [n%].
-fn get_alsa_percent(value: &AlsaValue) -> u8 {
-    if value.maximum <= value.minimum {
-        return VOLUME_UNKNOWN;
-    }
-    if value.value <= value.minimum {
-        return 0;
-    }
-    if value.value >= value.maximum {
-        return 100;
-    }
-    (((value.value - value.minimum) * 100 + (value.maximum - value.minimum) / 2)
-        / (value.maximum - value.minimum)) as u8
-}
-
-/// Appends the output of one card; returns whether the card has an output
-/// to report at all.
-fn append_alsa_card(
-    card: u32,
-    card_name: &str,
-    main: bool,
-    devices: &mut Vec<SoundDevice>,
-) -> bool {
-    let mut name = card_name.to_string();
-    let mut volume = VOLUME_UNKNOWN;
-    let mut found = false;
-    let mut active = true;
-
-    let path = format!("/dev/snd/controlC{card}");
-    // SAFETY: open/close and the control ioctls on our own fds and buffers.
-    let fd = unsafe {
-        libc::open(
-            std::ffi::CString::new(path).unwrap_or_default().as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        // Not a card without an output: still reported, without a volume.
-        found = true;
-    } else {
-        if let Some(control) = find_alsa_volume(&mut AlsaControls::new(fd)) {
-            found = true;
-            if !control.base.is_empty() {
-                name.push(' ');
-                name.push_str(&String::from_utf8_lossy(&control.base));
-            }
-            if let Some(value) = read_alsa_value(fd, &control.id) {
-                volume = get_alsa_percent(&value);
-            }
-            let mut switches = AlsaControls::new(fd);
-            if let Some(switch_value) = find_alsa_switch(&mut switches, &control)
-                .and_then(|switch_id| read_alsa_value(fd, &switch_id))
-            {
-                active = switch_value.value != 0;
-                if !active {
-                    // A muted control reports 0%, like a muted sink.
-                    volume = 0;
-                }
-            }
-        } else {
-            // No volume control: an HDMI/DP card with only a playback
-            // switch — still an output, without a percentage.
-            if let Some(switch_control) = find_alsa_playback_switch(&mut AlsaControls::new(fd)) {
-                found = true;
-                if !switch_control.base.is_empty() {
-                    name.push(' ');
-                    name.push_str(&String::from_utf8_lossy(&switch_control.base));
-                }
-                if let Some(switch_value) = read_alsa_value(fd, &switch_control.id) {
-                    active = switch_value.value != 0;
-                    if !active {
-                        volume = 0;
-                    }
-                }
-            }
-        }
-        unsafe { libc::close(fd) };
-    }
-
-    if !found {
-        return false;
-    }
-
-    if main {
-        // The default soundType is MAIN: only the main output is reported.
-        devices.push(SoundDevice {
-            // "hw:0" is how the card is named everywhere else in ALSA.
-            identifier: format!("hw:{card}"),
-            platform_api: "ALSA".to_string(),
-            name,
-            volume,
-            is_main: main,
-            is_active: active,
-        });
-    }
-    true
-}
-
-/// detectAlsa: the cards from /proc/asound/cards.
-fn detect_alsa(devices: &mut Vec<SoundDevice>) -> Result<(), &'static str> {
-    let Some(cards) = util::read_file("/proc/asound/cards") else {
-        return Err("Failed to read the ALSA card list");
-    };
-    let mut main = true; // the machine's main output is the first card that has one
-    let mut output = false;
-
-    for line in cards.lines() {
-        // One line per card with the index in the first column; the card's
-        // long name is on the line below and does not start with a digit.
-        // The reported name is the one behind the dash.
-        let Some((number_text, rest)) = line.split_once('[') else {
-            continue;
-        };
-        let Ok(number) = number_text.trim().parse::<i64>() else {
-            continue;
-        };
-        if number < 0 {
-            continue;
-        }
-        let Some(close) = rest.find(']') else {
-            continue;
-        };
-        let Some(dash) = rest[close..].find(" - ") else {
-            continue;
-        };
-        let card_name = rest[close + dash + 3..].trim_end_matches(' ');
-        if append_alsa_card(number as u32, card_name, main, devices) {
-            main = false;
-            output = true;
-        }
-    }
-
-    if !output {
-        return Err("No ALSA card with a playback control was found");
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // the server
 // ---------------------------------------------------------------------------
 
 fn detect_pulse_audio(devices: &mut Vec<SoundDevice>) -> Result<(), &'static str> {
     let default_socket_path = default_socket_path();
-    let mut fd = -1;
+    let mut transport: Option<Conn> = None;
 
     if let Ok(server_list) = std::env::var("PULSE_SERVER") {
         // $PULSE_SERVER may list several whitespace separated candidates;
         // the first one that accepts a connection wins, like libpulse.
         for server in server_list.split([' ', '\t']).filter(|s| !s.is_empty()) {
-            fd = connect_server(server, &default_socket_path);
-            if fd >= 0 {
+            transport = connect_server(server, &default_socket_path);
+            if transport.is_some() {
                 break;
             }
         }
     } else if !default_socket_path.is_empty() {
-        fd = connect_unix_socket(&default_socket_path);
+        transport = connect_unix_socket(&default_socket_path);
     }
 
-    if fd < 0 {
+    let Some(conn) = transport else {
         return Err("Failed to connect to the pulseaudio server");
-    }
+    };
 
     let mut conn = PulseConn {
-        fd,
+        conn,
         version: PA_VERSION,
         next_tag: 0,
         frame: Vec::new(),
     };
-    let outcome = handshake(&mut conn).and_then(|(server_name, default_sink_name)| {
+    handshake(&mut conn).and_then(|(server_name, default_sink_name)| {
         fetch_sink_list(&mut conn, devices, &server_name, &default_sink_name)
-    });
-    unsafe { libc::close(fd) };
-    outcome
+    })
 }
 
-/// ffDetectSound: the server first, the ALSA hardware only after it.
+/// ffDetectSound: the server only. Upstream falls back to ALSA kernel
+/// ioctls when no server answers; those have no safe-Rust API and are not
+/// ported, so serverless systems report no sound devices.
 fn detect() -> Result<Vec<SoundDevice>, &'static str> {
     let mut devices = Vec::new();
-    let error = match detect_pulse_audio(&mut devices) {
-        Ok(()) => return Ok(devices),
-        Err(error) => error,
-    };
-
-    // No server answered. The ALSA cards are read instead — but only ever
-    // after the server, never instead of it.
-    let detected = devices.len();
-    match detect_alsa(&mut devices) {
-        Ok(()) => Ok(devices),
-        Err(_) if devices.len() > detected => Ok(devices),
-        Err(_) => Err(error),
-    }
+    detect_pulse_audio(&mut devices)?;
+    Ok(devices)
 }
 
 // ---------------------------------------------------------------------------
@@ -1675,83 +1093,6 @@ mod tests {
         let mut reader = Reader::new(&payload);
         assert_eq!(reader.read_u32_value(), None);
         assert!(reader.error);
-    }
-
-    #[test]
-    fn alsa_suffixes_match_word_boundaries() {
-        // "Master Playback Volume" → volume of base "Master".
-        let Some((is_switch, base)) = strip_alsa_name_suffix(b"Master Playback Volume") else {
-            panic!("expected a playback volume suffix");
-        };
-        assert!(!is_switch);
-        assert_eq!(base, "Master".len());
-        // "Capture Volume" ends in " Volume" but is not an output.
-        assert!(strip_alsa_name_suffix(b"Capture Volume").is_none());
-        // The whole name may be just the suffix.
-        let Some((_, base)) = strip_alsa_name_suffix(b"Playback Volume") else {
-            panic!("expected the bare suffix to parse");
-        };
-        assert_eq!(base, 0);
-        // Switches are recognized.
-        let Some((is_switch, base)) = strip_alsa_name_suffix(b"IEC958 Playback Switch") else {
-            panic!("expected the playback switch suffix");
-        };
-        assert!(is_switch);
-        assert_eq!(base, "IEC958".len());
-        // A coincidental tail is not a suffix.
-        assert!(strip_alsa_name_suffix(b"XVolume").is_none());
-    }
-
-    #[test]
-    fn alsa_priorities_rank_main_controls() {
-        assert_eq!(get_alsa_control_priority(b"Master", 6), 0);
-        assert_eq!(get_alsa_control_priority(b"PCM", 3), 2);
-        assert_eq!(get_alsa_control_priority(b"Other", 5), ALSA_PRIORITY_NONE);
-    }
-
-    #[test]
-    fn alsa_percent_follows_the_control_scale() {
-        assert_eq!(
-            get_alsa_percent(&AlsaValue {
-                value: 0,
-                minimum: 0,
-                maximum: 100
-            }),
-            0
-        );
-        assert_eq!(
-            get_alsa_percent(&AlsaValue {
-                value: 100,
-                minimum: 0,
-                maximum: 100
-            }),
-            100
-        );
-        assert_eq!(
-            get_alsa_percent(&AlsaValue {
-                value: 50,
-                minimum: 0,
-                maximum: 100
-            }),
-            50
-        );
-        assert_eq!(
-            get_alsa_percent(&AlsaValue {
-                value: 46,
-                minimum: 0,
-                maximum: 87
-            }),
-            53
-        );
-        // An inverted range says nothing at all.
-        assert_eq!(
-            get_alsa_percent(&AlsaValue {
-                value: 5,
-                minimum: 10,
-                maximum: 5
-            }),
-            VOLUME_UNKNOWN
-        );
     }
 
     #[test]
