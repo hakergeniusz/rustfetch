@@ -1587,8 +1587,14 @@ pub fn collect_json(
             PresetJob::Module(module) => JsonItem {
                 type_name: canonical_type(module.name).to_string(),
                 // A module without a ported generator still prints the
-                // fixed upstream error for generator-less modules.
-                outcome: module.json.map_or(JsonOutcome::Unsupported, |json| (json)(instance)),
+                // fixed upstream error for generator-less modules. Bare
+                // Custom is the exception: upstream renders its (empty)
+                // format string as the JSON result instead of erroring.
+                outcome: match module.json {
+                    Some(json) => (json)(instance),
+                    None if module.name == "custom" => custom::json("", instance),
+                    None => JsonOutcome::Unsupported,
+                },
                 stat: None,
             },
             PresetJob::ModuleOpts { def, opts } => {

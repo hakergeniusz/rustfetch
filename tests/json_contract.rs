@@ -351,6 +351,18 @@ fn structure_selects_exactly_two_items_in_order() {
 }
 
 #[test]
+fn bare_custom_module_renders_an_empty_json_result() {
+    // Upstream ffGenerateCustomJsonResult renders the format string, so a
+    // bare Custom module (empty format) yields "" in pipe mode. The other
+    // generator-less modules (Separator, Break, Colors) stay unsupported.
+    let document = parse_output(&["--format", "json", "--pipe", "--structure", "Custom"]);
+    let objects = items(&document);
+    assert_eq!(objects.len(), 1, "expected exactly the Custom item: {objects:?}");
+    assert_eq!(types(objects), ["Custom"]);
+    assert_eq!(objects[0].get("result"), Some(&JsonValue::Str(String::new())));
+}
+
+#[test]
 fn short_and_long_json_flags_are_identical() {
     let short = stdout(&["-j", "--pipe", "--structure", "OS:Kernel", "--local-only"]);
     let long = stdout(&["--json", "--pipe", "--structure", "OS:Kernel", "--local-only"]);
