@@ -80,7 +80,75 @@ pub struct HostResult {
     uuid: String,
 }
 
+/// host_android.c: `ro.product.model` becomes the version with the device
+/// name (when it prefixes the model) stripped off the front.
+#[allow(dead_code)]
+pub(crate) fn android_model_version(model: &str, name: &str) -> String {
+    if !name.is_empty()
+        && let Some(head) = model.get(..name.len())
+        && head.eq_ignore_ascii_case(name)
+    {
+        return model.get(name.len()..).unwrap_or_default().trim_start().to_string();
+    }
+    model.to_string()
+}
+
+/// host_android.c: the manufacturer prefixes the device name unless the
+/// name already starts with it.
+#[allow(dead_code)]
+pub(crate) fn prepend_vendor(name: &str, vendor: &str) -> String {
+    if vendor.is_empty() {
+        return name.to_string();
+    }
+    if name.is_empty() {
+        return vendor.to_string();
+    }
+    let already = name
+        .get(..vendor.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(vendor));
+    if already {
+        name.to_string()
+    } else {
+        format!("{vendor} {name}")
+    }
+}
+
+/// host_android.c: no DMI on Android; every field comes from system
+/// properties, in the upstream priority order.
+#[cfg(target_os = "android")]
+fn detect_android() -> HostResult {
+    let mut host = HostResult::default();
+    host.family = util::android_property("ro.product.device").unwrap_or_default();
+    host.name = [
+        "ro.product.marketname",
+        "ro.vendor.product.display",
+        "ro.vivo.market.name",
+        "ro.product.oppo_model",
+        "ro.oppo.market.name",
+        "ro.vendor.oplus.market.enname",
+        "ro.config.devicename",
+        "ro.config.marketing_name",
+        "ro.product.vendor.model",
+        "ro.product.brand",
+    ]
+    .iter()
+    .find_map(|prop| util::android_property(prop))
+    .unwrap_or_default();
+    host.version = util::android_property("ro.product.model")
+        .map(|model| android_model_version(&model, &host.name))
+        .unwrap_or_default();
+    host.vendor = util::android_property("ro.product.manufacturer").unwrap_or_default();
+    host.name = prepend_vendor(&host.name, &host.vendor);
+    host
+}
+
 fn detect() -> HostResult {
+    // Android has no DMI tables; upstream reads system properties instead.
+    #[cfg(target_os = "android")]
+    {
+        return detect_android();
+    }
+    #[allow(unreachable_code)]
     let mut host = HostResult::default();
 
     let product_name = get_smbios_value(
@@ -213,6 +281,23 @@ mod tests {
         assert!(!is_smbios_value_set("To be filled by O.E.M."));
         assert!(!is_smbios_value_set("0x0000"));
         assert!(!is_smbios_value_set(""));
+    }
+
+    #[test]
+    fn android_model_prefix_is_stripped_case_insensitively() {
+        assert_eq!(android_model_version("Galaxy S24 SM-S921B", "Galaxy S24"), "SM-S921B");
+        assert_eq!(android_model_version("galaxy s24 ultra", "Galaxy S24"), "ultra");
+        assert_eq!(android_model_version("Pixel 9", "Galaxy S24"), "Pixel 9");
+        assert_eq!(android_model_version("Pixel 9", ""), "Pixel 9");
+    }
+
+    #[test]
+    fn android_vendor_prefix_rules_match_upstream() {
+        assert_eq!(prepend_vendor("Galaxy S24", "Samsung"), "Samsung Galaxy S24");
+        assert_eq!(prepend_vendor("Samsung Galaxy S24", "Samsung"), "Samsung Galaxy S24");
+        assert_eq!(prepend_vendor("samsung Galaxy", "Samsung"), "samsung Galaxy");
+        assert_eq!(prepend_vendor("", "Samsung"), "Samsung");
+        assert_eq!(prepend_vendor("Galaxy S24", ""), "Galaxy S24");
     }
 
     #[test]

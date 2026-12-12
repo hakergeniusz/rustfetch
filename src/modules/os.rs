@@ -107,6 +107,13 @@ impl OsResult {
     /// need no porting: bedrock installs are not detectable here and the
     /// HarmonyOS branch keys off sysname.)
     pub(crate) fn detect() -> OsResult {
+        // Android has no os-release files; upstream reads system properties
+        // in os_android.c instead.
+        #[cfg(target_os = "android")]
+        {
+            return detect_android();
+        }
+        #[allow(unreachable_code)]
         let mut os = OsResult::default();
         parse_os_release("/etc/os-release", &mut os);
         if os.id.is_empty() || os.version.is_empty() || os.pretty_name.is_empty() || os.codename.is_empty() {
@@ -130,6 +137,53 @@ impl OsResult {
             .map(|value| value.to_lowercase())
             .collect();
         (id, name, id_like)
+    }
+}
+
+/// Android version-history codenames (os_android.c). The major version is
+/// the leading digit run of `ro.build.version.release`.
+#[allow(dead_code)]
+fn android_codename_for(version: &str) -> Option<&'static str> {
+    let mut major: u32 = 0;
+    for c in version.chars().take_while(|c| c.is_ascii_digit()) {
+        major = major * 10 + (c as u32 - '0' as u32);
+    }
+    Some(match major {
+        17 => "Cinnamon Bun",
+        16 => "Baklava",
+        15 => "Vanilla Ice Cream",
+        14 => "Upside Down Cake",
+        13 => "Tiramisu",
+        12 => "Snow Cone",
+        11 => "Red Velvet Cake",
+        10 => "Quince Tart",
+        9 => "Pie",
+        8 => "Oreo",
+        7 => "Nougat",
+        6 => "Marshmallow",
+        5 => "Lollipop",
+        _ => return None,
+    })
+}
+
+/// os_android.c: name/id are static, version and build id come from system
+/// properties, and prettyName stays empty (the text output composes
+/// "Android <codename> <version>" from the separate fields).
+#[cfg(target_os = "android")]
+fn detect_android() -> OsResult {
+    let version = util::android_property("ro.build.version.release").unwrap_or_default();
+    let codename = android_codename_for(&version)
+        .map(str::to_string)
+        .or_else(|| util::android_property("ro.build.version.codename"))
+        .unwrap_or_default();
+    OsResult {
+        name: "Android".to_string(),
+        id: "android".to_string(),
+        version_id: version.clone(),
+        version,
+        codename,
+        build_id: util::android_property("ro.build.id").unwrap_or_default(),
+        ..Default::default()
     }
 }
 
@@ -371,6 +425,17 @@ mod tests {
         };
         apply_distro_quirks(&mut os);
         assert_eq!(os.pretty_name, "Ubuntu 25.04 (development branch)");
+    }
+
+    #[test]
+    fn android_codenames_follow_the_version_history_table() {
+        assert_eq!(android_codename_for("15"), Some("Vanilla Ice Cream"));
+        assert_eq!(android_codename_for("14"), Some("Upside Down Cake"));
+        assert_eq!(android_codename_for("9"), Some("Pie"));
+        // Dotted releases key off the leading major version.
+        assert_eq!(android_codename_for("8.1.0"), Some("Oreo"));
+        assert_eq!(android_codename_for("REL"), None);
+        assert_eq!(android_codename_for(""), None);
     }
 
     #[test]

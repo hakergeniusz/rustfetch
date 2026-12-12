@@ -17,6 +17,19 @@ pub struct BoardResult {
 
 /// ffDetectBoard.
 pub fn detect() -> BoardResult {
+    // board_android.c: the board name is a system property on Android.
+    #[cfg(target_os = "android")]
+    {
+        return BoardResult {
+            name: util::android_property("ro.product.board")
+                .or_else(|| util::android_property("ro.board.platform"))
+                .unwrap_or_default(),
+            vendor: String::new(),
+            version: String::new(),
+            serial: String::new(),
+        };
+    }
+    #[allow(unreachable_code)]
     let mut result = BoardResult {
         name: String::new(),
         vendor: String::new(),

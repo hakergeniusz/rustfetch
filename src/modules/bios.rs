@@ -19,6 +19,25 @@ pub struct BiosResult {
 
 /// ffDetectBios.
 pub fn detect() -> BiosResult {
+    // bios_android.c: the bootloader version is a system property and the
+    // firmware type reads "Bootloader" instead of BIOS/UEFI.
+    #[cfg(target_os = "android")]
+    {
+        let mut version = util::android_property("ro.bootloader")
+            .or_else(|| util::android_property("ro.boot.bootloader"))
+            .unwrap_or_default();
+        if version.eq_ignore_ascii_case("unknown") {
+            version.clear();
+        }
+        return BiosResult {
+            date: String::new(),
+            release: String::new(),
+            vendor: String::new(),
+            version,
+            firmware_type: "Bootloader".to_string(),
+        };
+    }
+    #[allow(unreachable_code)]
     let mut result = BiosResult {
         date: String::new(),
         release: String::new(),

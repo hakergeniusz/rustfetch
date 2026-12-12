@@ -257,7 +257,60 @@ pub fn detect() -> Result<CpuResult, &'static str> {
 
     cpu_x86::detect_x86_specific(&mut cpu);
 
+    // Android /proc/cpuinfo rarely carries a model name; upstream fills the
+    // gaps from SoC system properties (cpu_linux.c detectAndroid).
+    #[cfg(target_os = "android")]
+    detect_android(&mut cpu);
+
     Ok(cpu)
+}
+
+/// Vendor spelling cleanup from detectAndroid: QTI becomes Qualcomm, any
+/// casing of MediaTek becomes MediaTek, anything else gets an uppercased
+/// first letter.
+#[allow(dead_code)]
+fn normalise_android_vendor(vendor: &str) -> String {
+    if vendor == "QTI" {
+        return "Qualcomm".to_string();
+    }
+    if vendor.eq_ignore_ascii_case("mediatek") {
+        return "MediaTek".to_string();
+    }
+    let mut chars = vendor.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// detectAndroid, minus the Qualcomm/MediaTek/Exynos marketing-name tables
+/// (raw SoC codes like `SM8750` therefore stay as-is on Android).
+#[cfg(target_os = "android")]
+fn detect_android(cpu: &mut CpuResult) {
+    if cpu.name.is_empty()
+        && let Some(model) = util::android_property("ro.soc.model")
+    {
+        cpu.name = model;
+        cpu.vendor.clear();
+    }
+    if cpu.vendor.is_empty() {
+        cpu.vendor = [
+            "ro.soc.manufacturer",
+            "ro.product.product.manufacturer",
+            "ro.product.vendor.manufacturer",
+        ]
+        .iter()
+        .find_map(|prop| util::android_property(prop))
+        .unwrap_or_default();
+        if cpu.vendor.is_empty()
+            && cpu.name.is_empty()
+            && let Some(platform) = util::android_property("ro.mediatek.platform")
+        {
+            cpu.name = platform;
+            cpu.vendor = "MediaTek".to_string();
+        }
+    }
+    cpu.vendor = normalise_android_vendor(&cpu.vendor);
 }
 
 /// Module options, ported from ffInitCPUOptions/ffParseCPUJsonObject: temp
@@ -519,4 +572,19 @@ pub fn json(instance: &Instance) -> JsonOutcome {
         None => obj.push("technology", Json::Null),
     }
     JsonOutcome::Result(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_vendor_spelling_matches_upstream() {
+        assert_eq!(normalise_android_vendor("QTI"), "Qualcomm");
+        assert_eq!(normalise_android_vendor("mediatek"), "MediaTek");
+        assert_eq!(normalise_android_vendor("MEDIATEK"), "MediaTek");
+        assert_eq!(normalise_android_vendor("samsung"), "Samsung");
+        assert_eq!(normalise_android_vendor("Qualcomm"), "Qualcomm");
+        assert_eq!(normalise_android_vendor(""), "");
+    }
 }
