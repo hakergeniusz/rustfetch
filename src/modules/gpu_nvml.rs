@@ -1,128 +1,100 @@
 //! NVML backend for the proprietary NVIDIA driver, ported from
-//! detection/gpu/gpu_nvidia.c. Loaded and initialized once; a failed load
-//! or init is remembered, so later GPUs skip it silently like upstream's
-//! "loading nvml library failed" path (the caller ignores the error).
+//! detection/gpu/gpu_nvidia.c. Upstream dlopens libnvidia-ml; this port
+//! queries nvidia-smi once (cached) and matches rows by PCI bus id.
+//! Fields nvidia-smi cannot report (NVML brand, GPU core count) stay
+//! unset where the dlopen version filled them.
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
-use super::{GpuResult, GPU_TYPE_DISCRETE};
+use super::GpuResult;
 
-const NVML_SUCCESS: c_int = 0;
-// NVML_CLOCK_GRAPHICS, NVML_TEMPERATURE_GPU.
-const CLOCK_GRAPHICS: c_int = 0;
-/// NVML_STRUCT_VERSION(Memory, 2): sizeof(nvmlMemory_v2_t) | (2 << 24).
-const MEMORY_V2_VERSION: c_uint = 40 | (2 << 24);
-/// NVML_STRUCT_VERSION(Temperature, 1).
-const TEMPERATURE_V1_VERSION: c_uint = 12 | (1 << 24);
-/// Brands mapping to FF_GPU_TYPE_DISCRETE: QUADRO, TESLA, NVS, GEFORCE,
-/// TITAN, QUADRO_RTX, NVIDIA_RTX.
-const DISCRETE_BRANDS: [u32; 7] = [1, 2, 3, 5, 6, 12, 13];
-
-#[repr(C)]
-struct MemoryV2 {
-    version: c_uint,
-    total: u64,
-    reserved: u64,
-    free: u64,
-    used: u64,
+/// One parsed nvidia-smi row (fields in query order).
+struct NvmlRow {
+    bus_id: (u64, u64, u64, u64),
+    name: String,
+    index: Option<u32>,
+    temperature: Option<f64>,
+    /// Memory total/used in bytes (nvidia-smi reports MiB).
+    memory_total: Option<u64>,
+    memory_used: Option<u64>,
+    max_clock_mhz: u32,
+    utilization_pct: Option<f64>,
+    pcie_max: (u16, u16),
+    pcie_curr: (u16, u16),
 }
 
-#[repr(C)]
-struct MemoryV1 {
-    version: c_uint,
-    total: u64,
-    free: u64,
-    used: u64,
+fn parse_bus_id(text: &str) -> Option<(u64, u64, u64, u64)> {
+    let (domain, rest) = text.split_once(':')?;
+    let (bus, device) = rest.split_once(':')?;
+    let (dev, func) = device.split_once('.')?;
+    Some((
+        u64::from_str_radix(domain, 16).ok()?,
+        u64::from_str_radix(bus, 16).ok()?,
+        u64::from_str_radix(dev, 16).ok()?,
+        func.parse().ok()?,
+    ))
 }
 
-#[repr(C)]
-struct TemperatureV1 {
-    version: c_uint,
-    sensor_type: c_int,
-    temperature: c_int,
+fn parse_u64(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
 }
 
-#[repr(C)]
-struct Utilization {
-    gpu: c_uint,
-    memory: c_uint,
-}
-
-type HandleFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
-type DeviceFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
-type ClockFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_uint) -> c_int;
-
-struct Api {
-    get_handle_by_bus_id: HandleFn,
-    get_brand: DeviceFn,
-    get_index: DeviceFn,
-    get_temperature: unsafe extern "C" fn(*mut c_void, *mut TemperatureV1) -> c_int,
-    get_memory_v2: DeviceFn,
-    get_memory_v1: DeviceFn,
-    get_core_count: DeviceFn,
-    get_max_clock: ClockFn,
-    get_utilization: DeviceFn,
-    get_max_pcie_gen: DeviceFn,
-    get_max_pcie_width: DeviceFn,
-    get_curr_pcie_gen: DeviceFn,
-    get_curr_pcie_width: DeviceFn,
-    get_name: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int,
-}
-
-unsafe fn sym(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
-    let Ok(name) = std::ffi::CString::new(name) else {
-        return None;
-    };
-    let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    (!ptr.is_null()).then_some(ptr)
-}
-
-/// Interprets a dlsym'd pointer as the function type the call site expects.
-unsafe fn fntype<T>(ptr: *mut c_void) -> T {
-    assert!(!ptr.is_null());
-    assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
-    unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) }
-}
-
-/// Loads libnvidia-ml and initializes it once; None after any failure.
-fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<&'static Api>> = OnceLock::new();
-    *API.get_or_init(|| unsafe {
-        let handle = ["libnvidia-ml.so.1", "libnvidia-ml.so"].iter().find_map(|name| {
-            let Ok(name) = std::ffi::CString::new(*name) else {
-                return None;
-            };
-            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-            (!handle.is_null()).then_some(handle)
-        })?;
-        macro_rules! need {
-            ($name:literal) => {
-                sym(handle, $name)?
-            };
+/// Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
+/// output. Columns: index, pci.bus_id, name, temperature.gpu,
+/// memory.total, memory.used, clocks.max.graphics, utilization.gpu,
+/// pcie.link.gen.max, pcie.link.width.max, pcie.link.gen.current,
+/// pcie.link.width.current.
+fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlRow> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() != 12 {
+            continue;
         }
-        let init_v2: unsafe extern "C" fn() -> c_int = fntype(need!("nvmlInit_v2"));
-        if init_v2() != NVML_SUCCESS {
-            return None;
+        let Some(bus_id) = parse_bus_id(cols[1].trim()) else {
+            continue;
+        };
+        let mib = |i: usize| parse_u64(cols[i]).map(|v| v * 1024 * 1024);
+        rows.push(NvmlRow {
+            bus_id,
+            name: cols[2].trim().to_string(),
+            index: parse_u64(cols[0]).and_then(|v| u32::try_from(v).ok()),
+            temperature: cols[3].trim().parse::<f64>().ok(),
+            memory_total: mib(4),
+            memory_used: mib(5),
+            max_clock_mhz: parse_u64(cols[6]).unwrap_or(0) as u32,
+            utilization_pct: cols[7].trim().parse::<f64>().ok(),
+            pcie_max: (
+                parse_u64(cols[8]).unwrap_or(0) as u16,
+                parse_u64(cols[9]).unwrap_or(0) as u16,
+            ),
+            pcie_curr: (
+                parse_u64(cols[10]).unwrap_or(0) as u16,
+                parse_u64(cols[11]).unwrap_or(0) as u16,
+            ),
+        });
+    }
+    rows
+}
+
+/// All NVIDIA GPUs from one cached nvidia-smi invocation.
+fn nvml_rows() -> &'static [NvmlRow] {
+    static ROWS: OnceLock<Vec<NvmlRow>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        let output = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=index,pci.bus_id,name,temperature.gpu,memory.total,memory.used,clocks.max.graphics,utilization.gpu,pcie.link.gen.max,pcie.link.width.max,pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                parse_nvidia_smi_csv(&String::from_utf8_lossy(&output.stdout))
+            },
+            _ => Vec::new(),
         }
-        // Upstream registers nvmlShutdown via atexit; process teardown is
-        // not observable, so it is skipped here.
-        Some(&*Box::leak(Box::new(Api {
-            get_handle_by_bus_id: fntype(need!("nvmlDeviceGetHandleByPciBusId_v2")),
-            get_brand: fntype(need!("nvmlDeviceGetBrand")),
-            get_index: fntype(need!("nvmlDeviceGetIndex")),
-            get_temperature: fntype(need!("nvmlDeviceGetTemperatureV")),
-            get_memory_v2: fntype(need!("nvmlDeviceGetMemoryInfo_v2")),
-            get_memory_v1: fntype(need!("nvmlDeviceGetMemoryInfo")),
-            get_core_count: fntype(need!("nvmlDeviceGetNumGpuCores")),
-            get_max_clock: fntype(need!("nvmlDeviceGetMaxClockInfo")),
-            get_utilization: fntype(need!("nvmlDeviceGetUtilizationRates")),
-            get_max_pcie_gen: fntype(need!("nvmlDeviceGetMaxPcieLinkGeneration")),
-            get_max_pcie_width: fntype(need!("nvmlDeviceGetMaxPcieLinkWidth")),
-            get_curr_pcie_gen: fntype(need!("nvmlDeviceGetCurrPcieLinkGeneration")),
-            get_curr_pcie_width: fntype(need!("nvmlDeviceGetCurrPcieLinkWidth")),
-            get_name: fntype(need!("nvmlDeviceGetName")),
-        })))
     })
 }
 
@@ -134,127 +106,57 @@ pub(crate) fn detect(
     temp: bool,
     driver_specific: bool,
 ) {
-    let Some(api) = api() else {
+    let Some(row) = nvml_rows().iter().find(|row| row.bus_id == bus_id) else {
         return;
     };
-    unsafe {
-        let bus_id_str = format!("{:04x}:{:02x}:{:02x}.{}", bus_id.0, bus_id.1, bus_id.2, bus_id.3);
-        let Ok(bus_id_str) = std::ffi::CString::new(bus_id_str) else {
-            return;
-        };
-        let mut device: *mut c_void = std::ptr::null_mut();
-        if (api.get_handle_by_bus_id)(bus_id_str.as_ptr(), &mut device) != NVML_SUCCESS {
-            return;
-        }
 
-        // result.type: NVML brands that mean discrete
-        let mut brand: u32 = 0;
-        if (api.get_brand)(device, (&mut brand as *mut u32).cast()) == NVML_SUCCESS
-            && DISCRETE_BRANDS.contains(&brand)
-        {
-            gpu.gpu_type = GPU_TYPE_DISCRETE;
+    if let Some(index) = row.index {
+        gpu.index = Some(index);
+    }
+    if temp && let Some(temperature) = row.temperature {
+        gpu.temperature = Some(temperature);
+    }
+    if driver_specific {
+        if let (Some(total), Some(used)) = (row.memory_total, row.memory_used) {
+            gpu.dedicated_total = Some(total);
+            gpu.dedicated_used = Some(used);
         }
+        if row.max_clock_mhz != 0 {
+            gpu.frequency = row.max_clock_mhz;
+        }
+        if let Some(utilization) = row.utilization_pct {
+            gpu.core_usage = Some(utilization);
+        }
+        gpu.pcie_max = row.pcie_max;
+        gpu.pcie_curr = row.pcie_curr;
+    }
+    if !row.name.is_empty() {
+        gpu.name = row.name.clone();
+    }
+}
 
-        // result.index
-        let mut index: c_uint = 0;
-        if (api.get_index)(device, (&mut index as *mut c_uint).cast()) == NVML_SUCCESS {
-            gpu.index = Some(index);
-        }
+#[cfg(test)]
+mod tests {
+    use super::{parse_bus_id, parse_nvidia_smi_csv};
 
-        // result.temp
-        if temp {
-            let mut request = TemperatureV1 {
-                version: TEMPERATURE_V1_VERSION,
-                sensor_type: 0, // NVML_TEMPERATURE_GPU
-                temperature: 0,
-            };
-            if (api.get_temperature)(device, &mut request) == NVML_SUCCESS {
-                gpu.temperature = Some(f64::from(request.temperature));
-            }
-        }
+    #[test]
+    fn parses_nvidia_smi_rows() {
+        let text = "0, 00000000:01:00.0, NVIDIA GeForce RTX 4070, 55, 12282, 1234, 2610, 12, 4, 16, 4, 16\n1, 00000000:02:00.0, Tesla T4, N/A, 15360, 0, 1980, 0, 3, 16, 3, 16\n";
+        let rows = parse_nvidia_smi_csv(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "NVIDIA GeForce RTX 4070");
+        assert_eq!(rows[0].bus_id, (0, 1, 0, 0));
+        assert_eq!(rows[0].temperature, Some(55.0));
+        assert_eq!(rows[0].memory_total, Some(12282 * 1024 * 1024));
+        assert_eq!(rows[0].max_clock_mhz, 2610);
+        assert_eq!(rows[0].pcie_max, (4, 16));
+        assert_eq!(rows[1].temperature, None);
+    }
 
-        // result.memory: dedicated
-        if driver_specific {
-            let mut memory = MemoryV2 {
-                version: MEMORY_V2_VERSION,
-                total: 0,
-                reserved: 0,
-                free: 0,
-                used: 0,
-            };
-            if (api.get_memory_v2)(device, (&mut memory as *mut MemoryV2).cast()) == NVML_SUCCESS {
-                gpu.dedicated_total = Some(memory.used + memory.free);
-                gpu.dedicated_used = Some(memory.used);
-            } else {
-                let mut memory_v1 = MemoryV1 {
-                    version: 0,
-                    total: 0,
-                    free: 0,
-                    used: 0,
-                };
-                if (api.get_memory_v1)(device, (&mut memory_v1 as *mut MemoryV1).cast())
-                    == NVML_SUCCESS
-                {
-                    gpu.dedicated_total = Some(memory_v1.total);
-                    gpu.dedicated_used = Some(memory_v1.used);
-                }
-            }
-        }
-
-        // result.coreCount
-        if driver_specific {
-            let mut cores: c_uint = 0;
-            if (api.get_core_count)(device, (&mut cores as *mut c_uint).cast()) == NVML_SUCCESS {
-                gpu.core_count = Some(cores as i32);
-            }
-        }
-
-        // result.frequency
-        if driver_specific {
-            let mut mhz: c_uint = 0;
-            if (api.get_max_clock)(device, CLOCK_GRAPHICS, &mut mhz) == NVML_SUCCESS {
-                gpu.frequency = mhz;
-            }
-        }
-
-        // result.coreUsage
-        if driver_specific {
-            let mut utilization = Utilization { gpu: 0, memory: 0 };
-            if (api.get_utilization)(device, (&mut utilization as *mut Utilization).cast())
-                == NVML_SUCCESS
-            {
-                gpu.core_usage = Some(f64::from(utilization.gpu));
-            }
-        }
-
-        // result.name: NVML's name replaces the pci.ids one
-        let mut name = [0u8; 96]; // NVML_DEVICE_NAME_V2_BUFFER_SIZE
-        if (api.get_name)(device, name.as_mut_ptr().cast(), name.len() as c_uint)
-            == NVML_SUCCESS
-        {
-            let end = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
-            if let Ok(nvml_name) = std::str::from_utf8(&name[..end]) {
-                gpu.name = nvml_name.to_string();
-            }
-        }
-
-        // result.psMax / result.psCurr
-        if driver_specific {
-            let mut value: c_uint = 0;
-            if (api.get_max_pcie_gen)(device, (&mut value as *mut c_uint).cast()) == NVML_SUCCESS {
-                gpu.pcie_max.0 = value as u16;
-            }
-            if (api.get_max_pcie_width)(device, (&mut value as *mut c_uint).cast()) == NVML_SUCCESS
-            {
-                gpu.pcie_max.1 = value as u16;
-            }
-            if (api.get_curr_pcie_gen)(device, (&mut value as *mut c_uint).cast()) == NVML_SUCCESS {
-                gpu.pcie_curr.0 = value as u16;
-            }
-            if (api.get_curr_pcie_width)(device, (&mut value as *mut c_uint).cast()) == NVML_SUCCESS
-            {
-                gpu.pcie_curr.1 = value as u16;
-            }
-        }
+    #[test]
+    fn parses_bus_ids() {
+        assert_eq!(parse_bus_id("00000000:0a:1f.3"), Some((0, 10, 31, 3)));
+        assert_eq!(parse_bus_id("0001:0a:1f.3"), Some((1, 10, 31, 3)));
+        assert_eq!(parse_bus_id("junk"), None);
     }
 }
