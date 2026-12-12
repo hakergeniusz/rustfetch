@@ -22,9 +22,6 @@ fn max_leaf() -> Option<u32> {
     Some(result.eax)
 }
 
-/// OS-level AVX/AVX-512 support: std's feature detection performs the
-/// CPUID + XGETBV (XCR0) checks itself, so no inline asm is needed here.
-
 /// ffCPUDetectByCpuid: base/max frequencies from leaf 0x16 and the
 /// x86-64 microarchitecture level from leaves 1 and 7. Note the upstream
 /// code masks ECX with bit_SSE2 (EDX's bit in the spec); ported literally.

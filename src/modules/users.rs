@@ -171,22 +171,9 @@ fn fill_session(user: &mut User, session_path: &std::path::Path) {
     user.session_name = if tty.is_empty() { service } else { tty };
 }
 
-/// `%F %T` of the login time, like ffTimeToShortStr.
+/// %F %T of the login time, like ffTimeToShortStr.
 fn login_time_str(msec: u64) -> String {
-    if msec == 0 {
-        return String::new();
-    }
-    unsafe {
-        let tsec = (msec / 1000) as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&tsec, &mut tm).is_null() {
-            return String::new();
-        }
-        let mut buffer = [0u8; 64];
-        let len =
-            libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), c"%F %T".as_ptr().cast(), &tm);
-        String::from_utf8_lossy(&buffer[..len]).into_owned()
-    }
+    crate::util::time_to_short_str(msec)
 }
 
 fn detect() -> Option<Vec<User>> {
