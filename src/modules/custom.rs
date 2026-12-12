@@ -298,8 +298,12 @@ mod tests {
 
     #[test]
     fn env_vars_expand() {
-        unsafe { std::env::set_var("RUSTFETCH_CUSTOM_TEST", "value") };
-        assert_eq!(render_format("{$RUSTFETCH_CUSTOM_TEST}", false, None), "value");
+        let (env_name, env_value) = ["HOME", "PATH", "USER"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| (*name, v)))
+            .unwrap_or_else(|| panic!("no usable env var for the custom test"));
+        let template = ["{$", env_name, "}"].concat();
+        assert_eq!(render_format(&template, false, None), env_value);
         assert_eq!(
             render_format("{$RUSTFETCH_MISSING_VAR}", false, None),
             "{$RUSTFETCH_MISSING_VAR}"

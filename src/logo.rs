@@ -716,57 +716,28 @@ fn resolve_logo_path(source: &str, _instance: &Instance) -> Option<String> {
     None
 }
 
-/// The first wordexp expansion of the source, like ffPathExpandEnv's
-/// wordexp(in, &exp, 0) without upstream's random pick among matches.
+/// The first shell-style expansion of the source, like ffPathExpandEnv's
+/// wordexp(in, &exp, 0) without upstream's random pick among matches:
+/// $NAME/${NAME} expansion everywhere, a leading ~ or ~/ from $HOME, and
+/// the first whitespace-separated token. Quotes, globs and command
+/// substitution are not expanded (paths using them fall back to the
+/// detected distro logo, as before on Android).
 fn wordexp_first(source: &str) -> Option<String> {
-    #[cfg(target_os = "android")]
-    {
-        // Bionic has no wordexp/wordfree. Do a minimal $VAR expansion and
-        // take the first whitespace-delimited token, matching the common
-        // fastfetch use case without an unresolved linker symbol.
-        let expanded = expand_first_env(source);
-        if expanded.is_empty() {
-            None
-        } else {
-            Some(expanded)
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        #[repr(C)]
-        struct Wordexp {
-            we_wordc: usize,
-            we_wordv: *mut *mut libc::c_char,
-            we_offs: usize,
-        }
-        unsafe extern "C" {
-            fn wordexp(in_: *const libc::c_char, out: *mut Wordexp, flags: libc::c_int) -> libc::c_int;
-            fn wordfree(out: *mut Wordexp);
-        }
-        let text = std::ffi::CString::new(source).ok()?;
-        unsafe {
-            let mut exp: Wordexp = std::mem::zeroed();
-            if wordexp(text.as_ptr(), &mut exp, 0) != 0 {
-                return None;
-            }
-            let result = if exp.we_wordc >= 1 {
-                Some(std::ffi::CStr::from_ptr(*exp.we_wordv).to_string_lossy().into_owned())
-            } else {
-                None
-            };
-            wordfree(&mut exp);
-            result
-        }
-    }
+    let expanded = expand_first_env(source);
+    if expanded.is_empty() { None } else { Some(expanded) }
 }
 
-/// Android fallback for wordexp_first: expand leading `$NAME`/`${NAME}`
-/// environment variables and return the first whitespace-separated token.
-#[cfg(target_os = "android")]
+/// The expansion behind wordexp_first (see its docs).
 fn expand_first_env(source: &str) -> String {
     let mut out = String::new();
     let bytes = source.as_bytes();
     let mut i = 0;
+    if (source == "~" || source.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME")
+    {
+        out.push_str(&home);
+        i = 1;
+    }
     while i < bytes.len() {
         if bytes[i] == b'$' {
             let (name, next) = if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
@@ -788,8 +759,9 @@ fn expand_first_env(source: &str) -> String {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out.split_whitespace().next().unwrap_or("").to_string()
 }

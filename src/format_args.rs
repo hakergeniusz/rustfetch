@@ -809,9 +809,15 @@ mod tests {
         // from the end, garbage tails are verbatim.
         assert_eq!(render_const("{$0}|{$+1}|{$-1}|{$-3}|{$1x}"), "{$0}|k0|k1|{$-3}|{$1x}");
         // No digits: an environment variable. Unset names stay verbatim.
-        // SAFETY: single-threaded use of a test-exclusive variable name.
-        unsafe { std::env::set_var("FF_FORMAT_ARGS_TEST", "hello") };
-        assert_eq!(render_const("{$FF_FORMAT_ARGS_TEST}|{$FF_FORMAT_ARGS_NOPE}"), "hello|{$FF_FORMAT_ARGS_NOPE}");
+        // (Use a variable the test process certainly has; mutating the
+        // environment needs unsafe set_var in edition 2024.)
+        let (env_name, env_value) = ["HOME", "PATH", "USER"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| (*name, v)))
+            .unwrap_or_else(|| panic!("no usable env var for the format-args test"));
+        let template = ["{$", env_name, "}|{$FF_FORMAT_ARGS_NOPE}"].concat();
+        let expected = [env_value.as_str(), "|{$FF_FORMAT_ARGS_NOPE}"].concat();
+        assert_eq!(render_const(&template), expected);
         assert_eq!(render_const("{$ }"), "{$ }");
     }
 

@@ -56,35 +56,45 @@ static WATCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static LINEWRAP_RESTORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CURSOR_RESTORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-extern "C" fn exit_signal_handler(_signal: libc::c_int) {
-    const RESTORE_LINEWRAP: &[u8] = b"\x1b[?7h";
-    const RESTORE_CURSOR: &[u8] = b"\x1b[?25h";
-    const LEAVE_ALT_BUFFER: &[u8] = b"\x1b[?1049l";
-    unsafe {
+/// Console restore on SIGINT/SIGTERM/SIGQUIT, mirroring init.c's
+/// exitSignalHandler: write the pending resets straight to stdout and
+/// exit(0). Runs on a signal-hook iterator thread instead of inside a
+/// raw signal handler, so no unsafe code is needed and stdio locks are
+/// not held across the restore writes (the process exits right after,
+/// like upstream, without flushing Rust's buffered writers).
+#[cfg(unix)]
+fn install_exit_signal_handler() {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    std::thread::spawn(|| {
+        let mut signals = match signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGQUIT,
+        ]) {
+            Ok(signals) => signals,
+            Err(_) => return,
+        };
+        if signals.forever().next().is_none() {
+            return;
+        }
+        let stdout = std::io::stdout();
         if LINEWRAP_RESTORE.load(std::sync::atomic::Ordering::Relaxed) {
-            libc::write(
-                libc::STDOUT_FILENO,
-                RESTORE_LINEWRAP.as_ptr().cast(),
-                RESTORE_LINEWRAP.len(),
-            );
+            let _ = rustix::io::write(stdout.as_fd(), b"\x1b[?7h");
         }
         if CURSOR_RESTORE.load(std::sync::atomic::Ordering::Relaxed) {
-            libc::write(
-                libc::STDOUT_FILENO,
-                RESTORE_CURSOR.as_ptr().cast(),
-                RESTORE_CURSOR.len(),
-            );
+            let _ = rustix::io::write(stdout.as_fd(), b"\x1b[?25h");
         }
         if WATCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-            libc::write(
-                libc::STDOUT_FILENO,
-                LEAVE_ALT_BUFFER.as_ptr().cast(),
-                LEAVE_ALT_BUFFER.len(),
-            );
+            let _ = rustix::io::write(stdout.as_fd(), b"\x1b[?1049l");
         }
-        libc::exit(0);
-    }
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
+    });
 }
+
+#[cfg(not(unix))]
+fn install_exit_signal_handler() {}
 
 /// rustfetch-only `--local-only`: a machine-local build can drop the two
 /// network-dependent modules so it never waits on DNS/HTTP. Stripped from
@@ -128,13 +138,7 @@ fn main() {
     } else {
         None
     };
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = exit_signal_handler as *const () as usize;
-        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
-        libc::sigaction(libc::SIGQUIT, &action, std::ptr::null_mut());
-    }
+    install_exit_signal_handler();
 
     // The structure string is colon-separated. Tokens are kept
     // verbatim: known ones select modules, unknown tokens become
