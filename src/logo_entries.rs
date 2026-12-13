@@ -1026,9 +1026,9 @@ pub static LOGO_ENTRIES: &[LogoEntry] = &[
     },
     LogoEntry {
         names: &["CuerdOS", "CuerdOS GNU/Linux"],
-        colors: &["33", "32"],
+        colors: &["32", "92"],
         color_keys: Some("32"),
-        color_title: Some("33"),
+        color_title: Some("92"),
         line_type: 0,
         art: include_str!("logo/c/cuerdos.txt"),
     },
@@ -3879,14 +3879,6 @@ pub static LOGO_ENTRIES: &[LogoEntry] = &[
         color_title: Some("38;5;32"),
         line_type: 0,
         art: include_str!("logo/t/truenas_scale.txt"),
-    },
-    LogoEntry {
-        names: &["Turkish"],
-        colors: &["39"],
-        color_keys: Some("34"),
-        color_title: Some("31"),
-        line_type: 0,
-        art: include_str!("logo/t/turkish.txt"),
     },
     LogoEntry {
         names: &["Tuxedo OS", "tuxedo"],
