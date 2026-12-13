@@ -12,7 +12,10 @@
 //! Every case runs both binaries with the same arguments and environment,
 //! with `NO_CONFIG=1` and rustfetch in `RUSTFETCH_PARITY_VERSION=1` mode. The
 //! cases cover all built-in distro logos, a matrix of terminal/locale/session
-//! environments, and raw PTY output at several widths.
+//! environments, terminal-emulator env fallbacks, shell env and real
+//! shell launchers, COLUMNS/LINES env, raw PTY output across many
+//! terminal sizes, and distro identities (from os-release fixtures in
+//! a mount namespace) across pipe, JSON and small-logo modes.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,7 +126,7 @@ fn assert_pair(reference: &Reference, args: &[&str], scenario: &[(&str, &str)]) 
 }
 
 /// First quoted alias on each `--list-logos` line, e.g. `"Amazon Linux" "amzn"`
-/// yields `Amazon Linux`. Both binaries list the same 548 entries.
+/// yields `Amazon Linux`. Both binaries list the same 547 entries.
 fn builtin_logo_names(reference: &Reference) -> Vec<String> {
     let out = Command::new(&reference.path)
         .args(["--list-logos", "--pipe"])
@@ -174,6 +177,12 @@ const ENVIRONMENTS: &[&[(&str, &str)]] = &[
     ],
     &[("XDG_CURRENT_DESKTOP", "GNOME"), ("DESKTOP_SESSION", "gnome")],
     &[("SHELL", "/bin/zsh")],
+    &[("COLUMNS", "30")],
+    &[("COLUMNS", "200"), ("LINES", "10")],
+    &[("TERM_PROGRAM", "kitty"), ("TERM_PROGRAM_VERSION", "0.30.0")],
+    &[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")],
+    &[("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8")],
+    &[("LC_ALL", "ja_JP.UTF-8"), ("LANG", "ja_JP.UTF-8")],
 ];
 
 #[test]
@@ -187,6 +196,198 @@ fn environment_matrix_matches_in_pipe_and_json_modes() {
             scenario,
         );
     }
+}
+
+/// Terminal-emulator identification is env-driven once no terminal
+/// process is found in the ancestor walk (TERM_PROGRAM, LC_TERMINAL,
+/// kitty/windows-terminal/alacritty pid-or-presence vars, TERM values),
+/// so sweep those inputs against the reference in both output modes.
+const TERMINAL_ENVIRONMENTS: &[&[(&str, &str)]] = &[
+    &[("TERM", "xterm")],
+    &[("TERM", "xterm-256color")],
+    &[("TERM", "screen-256color")],
+    &[("TERM", "tmux-256color")],
+    &[("TERM", "rxvt-unicode-256color")],
+    &[("TERM", "st-256color")],
+    &[("TERM", "linux")],
+    &[("TERM", "vt100")],
+    &[("TERM", "dumb")],
+    &[("TERM", "xterm-kitty")],
+    &[("TERM", "xterm-ghostty")],
+    &[("TERM", "alacritty")],
+    &[("TERM", "wezterm")],
+    &[("TERM", "foot")],
+    &[("TERM", "contour")],
+    &[("TERM", "unknown-term-xyz")],
+    &[("TERM_PROGRAM", "kitty"), ("TERM_PROGRAM_VERSION", "0.30.0")],
+    &[("TERM_PROGRAM", "alacritty"), ("TERM_PROGRAM_VERSION", "0.13.2")],
+    &[("TERM_PROGRAM", "ghostty"), ("TERM_PROGRAM_VERSION", "1.2.0")],
+    &[("TERM_PROGRAM", "wezterm"), ("TERM_PROGRAM_VERSION", "20240203")],
+    &[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.5.0")],
+    &[("TERM_PROGRAM", "Apple_Terminal"), ("TERM_PROGRAM_VERSION", "454")],
+    &[("TERM_PROGRAM", "vscode"), ("TERM_PROGRAM_VERSION", "1.85.0")],
+    &[("TERM_PROGRAM", "WarpTerminal"), ("TERM_PROGRAM_VERSION", "0.2024.1")],
+    &[("TERM_PROGRAM", "tmux"), ("TERM_PROGRAM_VERSION", "3.4")],
+    &[("TERM_PROGRAM", "contour"), ("TERM_PROGRAM_VERSION", "0.4.0")],
+    &[("TERM_PROGRAM", "foot"), ("TERM_PROGRAM_VERSION", "1.16.0")],
+    &[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.5.0")],
+    &[("KITTY_INSTALLATION_DIR", "/usr/lib/kitty")],
+    &[("KITTY_PID", "4194303")],
+    &[("WT_SESSION", "{00000000-0000-0000-0000-000000000000}")],
+    &[("WT_PROFILE_ID", "{00000000-0000-0000-0000-000000000000}")],
+    &[("ConEmuPID", "4194303")],
+    &[("ALACRITTY_SOCKET", "/tmp/alacritty.sock")],
+    &[("ALACRITTY_LOG", "/tmp/alacritty.log")],
+    &[("ALACRITTY_WINDOW_ID", "0x1")],
+    &[("KONSOLE_VERSION", "231200")],
+    &[("GNOME_TERMINAL_SCREEN", "/org/gnome/Terminal/screen/0")],
+    &[("GNOME_TERMINAL_SERVICE", ":1.42")],
+    &[("SSH_TTY", "/dev/pts/99")],
+];
+
+#[test]
+fn terminal_emulator_environments_match() {
+    let reference = reference_or_skip!();
+    for scenario in TERMINAL_ENVIRONMENTS {
+        assert_pair(
+            reference,
+            &["--pipe", "--structure", "Terminal", "--logo", "none"],
+            scenario,
+        );
+        assert_pair(
+            reference,
+            &["--format", "json", "--structure", "Terminal", "--logo", "none"],
+            scenario,
+        );
+    }
+}
+
+/// The `SHELL` env fallback and per-shell version dispatch inputs
+/// (including the pwsh-preview spelling upstream 2.72 added).
+const SHELL_ENVIRONMENTS: &[&[(&str, &str)]] = &[
+    &[("SHELL", "/bin/bash")],
+    &[("SHELL", "/bin/zsh")],
+    &[("SHELL", "/usr/bin/fish")],
+    &[("SHELL", "/bin/sh")],
+    &[("SHELL", "/usr/bin/dash")],
+    &[("SHELL", "/usr/bin/ksh")],
+    &[("SHELL", "/usr/bin/nu")],
+    &[("SHELL", "/usr/bin/xonsh")],
+    &[("SHELL", "/usr/bin/pwsh")],
+    &[("SHELL", "/usr/bin/pwsh-preview")],
+    &[("SHELL", "/usr/bin/pwsh"), ("POWERSHELL_VERSION", "7.4.6")],
+    &[("SHELL", "/bin/bash"), ("FFTS_IGNORE_PARENT", "1")],
+];
+
+#[test]
+fn shell_environments_match() {
+    let reference = reference_or_skip!();
+    for scenario in SHELL_ENVIRONMENTS {
+        assert_pair(
+            reference,
+            &["--format", "json", "--structure", "Shell", "--logo", "none"],
+            scenario,
+        );
+        assert_pair(
+            reference,
+            &["--pipe", "--structure", "Shell", "--logo", "none"],
+            scenario,
+        );
+    }
+}
+
+/// COLUMNS/LINES env influence width-sensitive rendering even when
+/// stdout is not a terminal; sweep them in pipe mode.
+#[test]
+fn columns_env_matches_in_pipe_mode() {
+    let reference = reference_or_skip!();
+    for scenario in [
+        &[("COLUMNS", "1")][..],
+        &[("COLUMNS", "30")][..],
+        &[("COLUMNS", "40")][..],
+        &[("COLUMNS", "80")][..],
+        &[("COLUMNS", "200")][..],
+        &[("COLUMNS", "500")][..],
+        &[("COLUMNS", "80"), ("LINES", "5")][..],
+        &[("COLUMNS", "40"), ("LINES", "100")][..],
+    ] {
+        assert_pair(
+            reference,
+            &["--pipe", "--structure", "Separator", "--logo", "arch"],
+            scenario,
+        );
+        assert_pair(
+            reference,
+            &["--pipe", "--structure", "OS"],
+            scenario,
+        );
+    }
+}
+
+/// Run a binary from inside a concrete shell process (both binaries
+/// see the same ancestor chain), or None when the shell is not
+/// installed. The shell is not exec'd away, so it stays the parent
+/// the shell/terminal ancestor walks start from.
+fn capture_via_shell(
+    shell: &str,
+    script: &str,
+    bin: &Path,
+    parity: bool,
+    scenario: &[(&str, &str)],
+) -> Option<Captured> {
+    let mut command = Command::new(shell);
+    command
+        .args(["-c", script])
+        .env("NO_CONFIG", "1")
+        .env("RF_BIN", bin)
+        .env_remove("RUSTFETCH_PARITY_VERSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if parity {
+        command.env("RUSTFETCH_PARITY_VERSION", "1");
+    }
+    for (key, value) in scenario {
+        command.env(key, value);
+    }
+    match command.output() {
+        Ok(out) => Some((out.stdout, out.stderr, out.status.code())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("spawn {shell} failed: {err}"),
+    }
+}
+
+#[test]
+fn shell_launchers_match() {
+    let reference = reference_or_skip!();
+    // POSIX shells share one -c script shape; fish expands $RF_BIN
+    // unquoted (its command-position variable expansion).
+    const POSIX_SCRIPT: &str =
+        "\"$RF_BIN\" --format json --structure Shell:Terminal --logo none";
+    const FISH_SCRIPT: &str = "$RF_BIN --format json --structure Shell:Terminal --logo none";
+    let shells: &[(&str, &str)] = &[
+        ("sh", POSIX_SCRIPT),
+        ("bash", POSIX_SCRIPT),
+        ("zsh", POSIX_SCRIPT),
+        ("dash", POSIX_SCRIPT),
+        ("ksh", POSIX_SCRIPT),
+        ("mksh", POSIX_SCRIPT),
+        ("fish", FISH_SCRIPT),
+    ];
+    let mut ran = 0;
+    for (shell, script) in shells {
+        for scenario in [&[][..], &[("FFTS_IGNORE_PARENT", "1")][..]] {
+            let upstream = capture_via_shell(shell, script, &reference.path, false, scenario);
+            let Some(upstream) = upstream else {
+                continue; // shell not installed; nothing to compare
+            };
+            ran += 1;
+            let local = capture_via_shell(shell, script, Path::new(BIN), true, scenario)
+                .unwrap_or_else(|| panic!("rustfetch binary missing under {shell}"));
+            assert_captured(upstream, local, &format!("launcher={shell} scenario={scenario:?}"));
+        }
+    }
+    assert!(ran > 0, "no shells found to launch parity binaries from");
 }
 
 #[test]
@@ -222,7 +423,7 @@ mod pty {
     use std::time::{Duration, Instant};
 
     /// Open a PTY pair sized to (24, cols): (master, slave) files.
-    fn open_pty_pair(cols: u16) -> (std::fs::File, std::fs::File) {
+    fn open_pty_pair(cols: u16, rows: u16) -> (std::fs::File, std::fs::File) {
         let master_fd = rustix::pty::openpt(
             rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY,
         )
@@ -234,7 +435,7 @@ mod pty {
         let master = std::fs::File::from(master_fd);
         rustix::termios::tcsetwinsize(
             &master,
-            rustix::termios::Winsize { ws_row: 24, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 },
+            rustix::termios::Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 },
         )
         .unwrap_or_else(|err| panic!("tcsetwinsize failed: {err}"));
         let slave_path = slave_name
@@ -267,16 +468,22 @@ mod pty {
             },
         }
     }
-    fn capture_pty(bin: &Path, parity: bool, scenario: &[(&str, &str)], cols: u16) -> Vec<u8> {
-        let (master, slave) = open_pty_pair(cols);
+    fn capture_pty(
+        bin: &Path,
+        parity: bool,
+        scenario: &[(&str, &str)],
+        cols: u16,
+        rows: u16,
+        args: &[&str],
+    ) -> (Vec<u8>, Option<i32>) {
+        let (master, slave) = open_pty_pair(cols, rows);
 
         // The command (and its slave Stdio) drops at the end of this block,
         // closing the parent's slave fd so the master sees EOF once the
         // child exits; keeping it alive would hang the drain loop below.
         let mut child = {
             let mut command = Command::new(bin);
-            command
-                .args(["--structure", "Separator", "--logo", "arch"])
+            command.args(args)
                 .env("NO_CONFIG", "1")
                 .env("TERM", "xterm-256color")
                 .env_remove("NO_COLOR")
@@ -318,8 +525,10 @@ mod pty {
             }
         }
         let status = child.wait().unwrap_or_else(|err| panic!("wait on PTY child failed: {err}"));
-        assert!(status.success());
-        out
+        // Some argument shapes legitimately exit nonzero in both
+        // binaries (e.g. --small with a logo that has no small variant
+        // exits 144 upstream and here); compare statuses, do not assert.
+        (out, status.code())
     }
 
     #[test]
@@ -332,18 +541,66 @@ mod pty {
                 &[("NO_COLOR", "1")][..],
                 &[("COLORTERM", "truecolor")][..],
             ] {
-                let upstream = capture_pty(&reference.path, false, scenario, cols);
-                let local = capture_pty(Path::new(BIN), true, scenario, cols);
+                let args = ["--structure", "Separator", "--logo", "arch"];
+                let upstream = capture_pty(&reference.path, false, scenario, cols, 24, &args);
+                let local = capture_pty(Path::new(BIN), true, scenario, cols, 24, &args);
                 assert_eq!(
                     upstream, local,
                     "PTY output differs at {cols} columns with {scenario:?}\nfastfetch: {}\nrustfetch: {}",
-                    preview(&upstream),
-                    preview(&local)
+                    preview(&upstream.0),
+                    preview(&local.0)
                 );
             }
         }
     }
+    #[test]
+    fn pty_output_matches_at_many_sizes() {
+        let reference = reference_or_skip!();
+        let sizes: &[(u16, u16)] = &[
+            (1, 24), (5, 24), (10, 24), (15, 24), (25, 24), (30, 24), (45, 24),
+            (50, 24), (60, 24), (70, 24), (90, 24), (100, 24), (110, 24), (140, 24),
+            (160, 24), (180, 24), (240, 24), (300, 24),
+            (30, 1), (30, 3), (30, 50), (80, 1), (80, 2), (80, 5), (80, 10),
+            (80, 50), (80, 100),
+        ];
+        for &(cols, rows) in sizes {
+            let args = ["--structure", "Separator", "--logo", "arch"];
+            let upstream = capture_pty(&reference.path, false, &[], cols, rows, &args);
+            let local = capture_pty(Path::new(BIN), true, &[], cols, rows, &args);
+            assert_eq!(
+                upstream, local,
+                "PTY output differs at {cols}x{rows}
+fastfetch: {}
+rustfetch: {}",
+                preview(&upstream.0),
+                preview(&local.0)
+            );
+        }
+        // Logo variants and a stable multi-module structure exercise
+        // the top-vs-left logo position and small-logo thresholds.
+        for (args, cols) in [
+            (&["--structure", "Separator", "--logo", "arch", "--small"][..], 30),
+            (&["--structure", "Separator", "--logo", "arch", "--small"][..], 80),
+            (&["--structure", "Separator", "--logo", "ubuntu"][..], 45),
+            (&["--structure", "Separator", "--logo", "ubuntu", "--small"][..], 45),
+            (&["--structure", "OS:Kernel:Separator", "--logo", "none"][..], 60),
+            (&["--structure", "OS:Kernel:Separator"][..], 25),
+            (&["--structure", "OS:Kernel:Separator", "--logo-position", "top"][..], 200),
+        ] {
+            let upstream = capture_pty(&reference.path, false, &[], cols, 24, args);
+            let local = capture_pty(Path::new(BIN), true, &[], cols, 24, args);
+            assert_eq!(
+                upstream, local,
+                "PTY output differs for {args:?} at {cols} columns
+fastfetch: {}
+rustfetch: {}",
+                preview(&upstream.0),
+                preview(&local.0)
+            );
+        }
+    }
 }
+
 
 /// Distro identities are simulated with a private mount namespace: a tmpfs is
 /// mounted over `/etc` and a fixture os-release is copied into it. Both
@@ -421,7 +678,7 @@ mod distro {
             })
             .collect();
         names.sort();
-        assert!(names.len() >= 10, "only {} distro fixtures", names.len());
+        assert!(names.len() >= 30, "only {} distro fixtures", names.len());
         names
     }
 
@@ -437,6 +694,7 @@ mod distro {
             for args in [
                 &["--pipe", "--structure", "OS"][..],
                 &["--format", "json", "--structure", "OS"][..],
+                &["--pipe", "--structure", "OS", "--small"][..],
             ] {
                 let upstream =
                     capture_distro(&reference.path, false, &os_release, args, &[]);
@@ -454,7 +712,17 @@ mod distro {
             return;
         }
         let os_release = fixture("ubuntu");
-        for dirs in ["/etc/xdg/kubuntu", "/etc/xdg/xfce", "/etc/xdg/mate"] {
+        for dirs in [
+            "/etc/xdg/kubuntu",
+            "/etc/xdg/xfce",
+            "/etc/xdg/mate",
+            "/etc/xdg/lubuntu",
+            "/etc/xdg/plasma",
+            "/etc/xdg/budgie",
+            "/etc/xdg/cinnamon",
+            "/etc/xdg/unity",
+            "/etc/xdg/sway",
+        ] {
             let scenario = [("XDG_CONFIG_DIRS", dirs)];
             for args in [
                 &["--pipe", "--structure", "OS"][..],
