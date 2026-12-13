@@ -130,7 +130,11 @@ impl OsResult {
     /// so a Kubuntu or Fedora Silverblue fixture picks its own logo.
     pub(crate) fn identity(&self) -> (Option<String>, Option<String>, Vec<String>) {
         let id = (!self.id.is_empty()).then(|| self.id.to_lowercase());
-        let name = (!self.pretty_name.is_empty()).then(|| self.pretty_name.clone());
+        // Upstream's logoGetBuiltinDetected tries os->name (the NAME
+        // field, possibly quirk-rewritten), not the pretty name: a
+        // versioned pretty name like "Rhino Linux 2024.2" can never
+        // match a logo entry, while the quirked name "Rhino Linux" does.
+        let name = (!self.name.is_empty()).then(|| self.name.clone());
         let id_like = self
             .id_like
             .split_whitespace()
@@ -242,10 +246,14 @@ fn apply_ubuntu_flavour(os: &mut OsResult) -> bool {
     for (prefix, name, id) in [
         ("Linux Lite ", "Linux Lite", "linuxlite"),
         ("Rhino Linux ", "Rhino Linux", "rhinolinux"),
-        ("VanillaOS ", "VanillaOS", "vanilla"),
+        // Upstream's VanillaOS branch sets only id/idLike; the name
+        // stays whatever the NAME field said ("Vanilla OS").
+        ("VanillaOS ", "", "vanilla"),
     ] {
         if os.pretty_name.starts_with(prefix) {
-            os.name = name.to_string();
+            if !name.is_empty() {
+                os.name = name.to_string();
+            }
             os.id = id.to_string();
             os.id_like = "ubuntu".to_string();
             if prefix != "VanillaOS " {
@@ -391,6 +399,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(build_output_default(&os, "Linux"), "Debian 12");
+    }
+
+    #[test]
+    fn vanillaos_flavour_keeps_parsed_name_and_identity_uses_name() {
+        // Upstream's VanillaOS branch only rewrites id/idLike; the
+        // NAME field ("Vanilla OS") survives.
+        let mut os = OsResult {
+            name: "Vanilla OS".into(),
+            pretty_name: "VanillaOS 24.10".into(),
+            id: "ubuntu".into(),
+            id_like: "debian".into(),
+            ..Default::default()
+        };
+        assert!(apply_ubuntu_flavour(&mut os));
+        assert_eq!(os.name, "Vanilla OS");
+        assert_eq!(os.id, "vanilla");
+        assert_eq!(os.id_like, "ubuntu");
+
+        // The logo identity carries the (quirked) name, not the
+        // versioned pretty name, so "Rhino Linux" can match its logo
+        // entry while "Rhino Linux 2024.2" never could.
+        let os = OsResult {
+            name: "Rhino Linux".into(),
+            pretty_name: "Rhino Linux 2024.2".into(),
+            id: "rhinolinux".into(),
+            id_like: "ubuntu".into(),
+            ..Default::default()
+        };
+        let (id, name, like) = os.identity();
+        assert_eq!(id.as_deref(), Some("rhinolinux"));
+        assert_eq!(name.as_deref(), Some("Rhino Linux"));
+        assert_eq!(like, ["ubuntu"]);
     }
 
     #[test]
