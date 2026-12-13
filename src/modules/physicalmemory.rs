@@ -1,13 +1,14 @@
-//! `physicalmemory` module: DIMM records from the raw SMBIOS table, ported
-//! from physicalmemory_linux.c. Type-17 structures are walked from the
-//! first occurrence to the end-of-table marker; the record offsets below
-//! include the 4-byte header, matching the upstream packed struct.
+//! `physicalmemory` module: DIMM records, ported from
+//! physicalmemory_linux.c. The primary source is udev's DMI database
+//! (/run/udev/data/+dmi:id, world-readable); the raw SMBIOS table walk
+//! below is the fallback when it is unavailable.
 
 use crate::{
     instance::Instance,
     json::{Json, JsonOutcome},
     modules::Row,
     smbios::SmbiosTable,
+    util,
 };
 
 const FF_SMBIOS_TYPE_MEMORY_DEVICE: u8 = 17;
@@ -250,8 +251,161 @@ fn parse_device(table: &SmbiosTable, offset: usize) -> Option<Device> {
     Some(device)
 }
 
+/// Decode udev \xHH escapes and apply the SMBIOS placeholder cleanup.
+fn udev_string(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x'
+            && let Ok(byte) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 2..i + 4]).unwrap_or(""), 16)
+        {
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&out).into_owned();
+    if decoded.starts_with("<OUT OF SPEC>") {
+        return String::new();
+    }
+    let cleaned = decoded.trim_end();
+    if super::host::is_smbios_value_set(cleaned) {
+        cleaned.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Physical memory from udev's DMI database (/run/udev/data/+dmi:id,
+/// systemd 248+): world-readable where /sys/firmware/dmi/tables/DMI and
+/// /dev/mem are root-only. Authoritative when any MEMORY_DEVICE_* property
+/// exists (even if every slot filters out); None means fall back to SMBIOS.
+fn detect_from_udev() -> Option<Vec<Device>> {
+    let content = util::read_file("/run/udev/data/+dmi:id")?;
+    struct Raw {
+        installed: bool,
+        size: u64,
+        total_width: u32,
+        data_width: u32,
+        max_speed: u32,
+        running_speed: u32,
+        form_factor: String,
+        bank: Option<String>,
+        locator_dev: Option<String>,
+        type_: String,
+        vendor: String,
+        serial: String,
+        part_number: String,
+    }
+    impl Default for Raw {
+        fn default() -> Self {
+            Self {
+                installed: true,
+                size: 0,
+                total_width: 0,
+                data_width: 0,
+                max_speed: 0,
+                running_speed: 0,
+                form_factor: String::new(),
+                bank: None,
+                locator_dev: None,
+                type_: String::new(),
+                vendor: String::new(),
+                serial: String::new(),
+                part_number: String::new(),
+            }
+        }
+    }
+    let mut by_index: std::collections::BTreeMap<u32, Raw> = std::collections::BTreeMap::new();
+    let mut found = false;
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("E:MEMORY_DEVICE_") else {
+            continue;
+        };
+        let Some(eq) = rest.find('=') else {
+            continue;
+        };
+        let (head, value) = rest.split_at(eq);
+        let value = &value[1..];
+        let Some((index_text, field)) = head.split_once('_') else {
+            continue;
+        };
+        let Ok(index) = index_text.parse::<u32>() else {
+            continue;
+        };
+        if index >= 256 {
+            continue;
+        }
+        found = true;
+        let entry = by_index.entry(index).or_default();
+        match field {
+            "SIZE" => {
+                entry.size = value.parse().unwrap_or(0);
+                if entry.size == 0 {
+                    entry.installed = false;
+                }
+            },
+            "PRESENT" => {
+                if value.parse::<u32>().unwrap_or(1) == 0 {
+                    entry.installed = false;
+                }
+            },
+            "TOTAL_WIDTH" => entry.total_width = value.parse().unwrap_or(0),
+            "DATA_WIDTH" => entry.data_width = value.parse().unwrap_or(0),
+            "SPEED_MTS" => entry.max_speed = value.parse().unwrap_or(0),
+            "CONFIGURED_SPEED_MTS" => entry.running_speed = value.parse().unwrap_or(0),
+            "FORM_FACTOR" => entry.form_factor = udev_string(value),
+            "BANK_LOCATOR" => entry.bank = Some(udev_string(value)),
+            "LOCATOR" => entry.locator_dev = Some(udev_string(value)),
+            "TYPE" => entry.type_ = udev_string(value),
+            "MANUFACTURER" => entry.vendor = udev_string(value),
+            "SERIAL_NUMBER" => entry.serial = udev_string(value),
+            "PART_NUMBER" => entry.part_number = udev_string(value),
+            _ => {},
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut devices = Vec::new();
+    for (_, raw) in by_index {
+        if !raw.installed {
+            continue;
+        }
+        let locator = match (&raw.bank, &raw.locator_dev) {
+            (Some(bank), Some(dev)) if !bank.is_empty() && !dev.is_empty() => format!("{bank}/{dev}"),
+            (Some(bank), _) if !bank.is_empty() => bank.clone(),
+            (_, Some(dev)) => dev.clone(),
+            _ => String::new(),
+        };
+        let mut vendor = raw.vendor;
+        update_vendor_string(&mut vendor);
+        devices.push(Device {
+            installed: true,
+            size: raw.size,
+            max_speed: raw.max_speed,
+            running_speed: raw.running_speed,
+            type_: if raw.type_.is_empty() { "Unknown".to_string() } else { raw.type_ },
+            form_factor: raw.form_factor,
+            locator,
+            vendor,
+            serial: raw.serial,
+            part_number: raw.part_number,
+            ecc: raw.total_width > 0 && raw.data_width > 0 && raw.total_width > raw.data_width,
+        });
+    }
+    Some(devices)
+}
+
 /// ffDetectPhysicalMemory.
 fn detect() -> Result<Vec<Device>, &'static str> {
+    // The udev DMI database is authoritative when present (upstream 2.72+).
+    if let Some(devices) = detect_from_udev() {
+        return Ok(devices);
+    }
     let table = SmbiosTable::load().ok_or("Failed to get SMBIOS data")?;
     if table.first_offset(FF_SMBIOS_TYPE_MEMORY_DEVICE).is_none() {
         return Err("Memory device is not found in SMBIOS data");
