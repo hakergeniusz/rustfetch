@@ -200,6 +200,74 @@ fn fill_vendor_and_name(gpu: &mut GpuResult, subclass: u8, vendor_id: u16, devic
     }
 }
 
+/// ffStrbufDecodeHexEscapeSequences: decode \xHH escapes (udev escapes
+/// characters that are not allowed in property values).
+fn decode_hex_escape_sequences(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 3 < bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'x'
+            && let Ok(byte) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 2..i + 4]).unwrap_or(""), 16)
+        {
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// parseModelName (upstream 2.72): the first matching property line, hex-
+/// decoded, trimmed, bracket content preferred, optional NVIDIA prefix
+/// stripped for the driver file.
+fn parse_model_name(data: &str, key: &str, strip_vendor_prefix: bool) -> Option<String> {
+    let raw = data.lines().find_map(|line| util::parse_prop_line(line, key))?;
+    if raw.is_empty() {
+        return None;
+    }
+    let mut name = decode_hex_escape_sequences(raw).trim_matches([' ', '\t']).to_string();
+    // hwdb names are `Codename [Marketing Name]`; like pci.ids, prefer
+    // the bracket content.
+    if name.len() > 1
+        && name.ends_with(']')
+        && let Some(opening) = name[..name.len() - 1].rfind('[')
+    {
+        name = name[opening + 1..name.len() - 1].to_string();
+    }
+    // The NVIDIA driver repeats the vendor in its Model line; dropping it
+    // keeps the pci.ids shape and lets the type heuristic see the family.
+    if strip_vendor_prefix && name.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("NVIDIA ")) {
+        name = name[7..].to_string();
+    }
+    let name = name.trim_matches([' ', '\t']).to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn name_from_file(path: &str, key: &str, strip_vendor_prefix: bool) -> Option<String> {
+    let data = util::read_file(path)?;
+    parse_model_name(&data, key, strip_vendor_prefix)
+}
+
+/// resolveNameFromFiles (upstream 2.72): the NVIDIA driver's own Model
+/// line first (only `Model:` is read; the sibling `power` file goes
+/// through the RM and can wake a GPU in runtime D3), then udev's hwdb
+/// ID_MODEL_FROM_DATABASE. The driver/udev already resolved the name at
+/// probe/boot time.
+fn resolve_name_from_files(pci_path: &str, is_nvidia: bool) -> Option<String> {
+    if is_nvidia {
+        let path = format!("/proc/driver/nvidia/gpus/{pci_path}/information");
+        if let Some(name) = name_from_file(&path, "Model:", true) {
+            return Some(name);
+        }
+    }
+    let path = format!("/run/udev/data/+pci:{pci_path}");
+    name_from_file(&path, "E:ID_MODEL_FROM_DATABASE=", false)
+}
 /// ffGPUDetectTypeByVendorAndName: the vendor/name heuristics for GPUs the
 /// specific detectors left unknown.
 fn detect_type_by_vendor_and_name(gpu: &mut GpuResult) {
@@ -228,7 +296,7 @@ fn detect_type_by_vendor_and_name(gpu: &mut GpuResult) {
                 GPU_TYPE_DISCRETE
             };
         },
-        "VMware" | "Parallels" => gpu.gpu_type = GPU_TYPE_INTEGRATED,
+        "VMware" | "Parallels" | "RedHat" => gpu.gpu_type = GPU_TYPE_INTEGRATED,
         _ => {},
     }
 }
@@ -496,7 +564,13 @@ fn detect_pci(
     }
 
     if gpu.name.is_empty() {
-        fill_vendor_and_name(&mut gpu, subclass_id, vendor_id as u16, device_id as u16);
+        // Upstream 2.72: stop at the first hit; unknown vendors are left
+        // to pci.ids, which also fills in `vendor`.
+        let resolved = if gpu.vendor.is_empty() { None } else { resolve_name_from_files(&pci_addr, gpu.vendor == "NVIDIA") };
+        match resolved {
+            Some(name) => gpu.name = name,
+            None => fill_vendor_and_name(&mut gpu, subclass_id, vendor_id as u16, device_id as u16),
+        }
     }
     detect_type_by_vendor_and_name(&mut gpu);
 
@@ -865,6 +939,43 @@ mod tests {
         assert_eq!(vendor_string(0x8086), Some("Intel"));
         assert_eq!(vendor_string(0x1234), Some("QEMU"));
         assert_eq!(vendor_string(0x9999), None);
+    }
+
+    #[test]
+    fn parse_model_name_matches_upstream_272() {
+        // hwdb bracket form reduces to the marketing name.
+        assert_eq!(
+            parse_model_name("E:ID_MODEL_FROM_DATABASE=GA106 [GeForce RTX 3050 OEM]\n", "E:ID_MODEL_FROM_DATABASE=", false).as_deref(),
+            Some("GeForce RTX 3050 OEM")
+        );
+        // NVIDIA driver Model line: the repeated vendor prefix is dropped.
+        assert_eq!(
+            parse_model_name("Model: \t\t NVIDIA GeForce RTX 3050 OEM\nIRQ: 162\n", "Model:", true).as_deref(),
+            Some("GeForce RTX 3050 OEM")
+        );
+        // ...but only when asked, and case-insensitively.
+        assert_eq!(
+            parse_model_name("Model: nvidia GeForce\n", "Model:", true).as_deref(),
+            Some("GeForce")
+        );
+        assert_eq!(
+            parse_model_name("Model: NVIDIA GeForce\n", "Model:", false).as_deref(),
+            Some("NVIDIA GeForce")
+        );
+        // Hex escapes decode before trimming/brackets.
+        assert_eq!(
+            parse_model_name("E:ID_MODEL_FROM_DATABASE=Foo \\x5bBar\\x5d\n", "E:ID_MODEL_FROM_DATABASE=", false).as_deref(),
+            Some("Bar")
+        );
+        // No matching line, an empty value and a name that brackets away
+        // to nothing all fail so the caller falls back to pci.ids.
+        assert_eq!(parse_model_name("Other: x\n", "Model:", true), None);
+        assert_eq!(parse_model_name("Model:\n", "Model:", true), None);
+        assert_eq!(parse_model_name("Model: []\n", "Model:", false), None);
+        // RedHat (Virtio GPU) is integrated like VMware/Parallels.
+        let mut gpu = GpuResult { vendor: "RedHat".to_string(), ..GpuResult::default() };
+        detect_type_by_vendor_and_name(&mut gpu);
+        assert_eq!(gpu.gpu_type, GPU_TYPE_INTEGRATED);
     }
 
     // pci.ids is not shipped on Android/Termux, so fill_vendor_and_name
