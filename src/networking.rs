@@ -9,12 +9,8 @@
 //! that enable it, with the same fallthrough to the traditional
 //! connect+send on failure.
 
-use std::ffi::{c_int, c_void, CString};
-
-use std::net::TcpStream;
-use std::os::fd::{AsRawFd, FromRawFd};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::os::fd::RawFd;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -23,10 +19,6 @@ use std::time::Duration;
 const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 
 enum SendStatus {
-    /// The fast path or inline send left the socket ready to read.
-    /// Only Linux/Android construct it (TCP Fast Open is Linux-only).
-    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-    Ready(TcpStream),
     /// The connect runs in a thread; the channel carries the socket when it
     /// succeeds and closes it on failure, like connectAndSend's error path.
     Threaded(JoinHandle<()>, mpsc::Receiver<Option<TcpStream>>),
@@ -51,13 +43,15 @@ impl State {
         Self { timeout, ipv6, tfo, status: SendStatus::Failed }
     }
 
-    /// ffNetworkingSendHttpRequest: build the request, resolve, socket,
-    /// fast path, then the traditional connect+send in a thread.
+    /// ffNetworkingSendHttpRequest: build the request, resolve, then
+    /// connect+send in a thread whose failure surfaces as a closed socket.
+    /// TCP Fast Open is not attempted: std has no TFO API, and the plain
+    /// connect produces the same response, just one RTT later.
     pub fn send(&mut self, host: &str, port: u16, path: &str, headers: &str) -> Result<(), &'static str> {
         let mut command = format!("GET {path} HTTP/1.0\r\nHost: ");
         if host.contains(':') {
             // An IPv6 literal has to be bracketed in the Host header
-            // (RFC 9110 7.2), while getaddrinfo() wants it bare.
+            // (RFC 9110 7.2), while resolution wants it bare.
             command.push('[');
             command.push_str(host);
             command.push(']');
@@ -71,82 +65,11 @@ impl State {
         command.push_str(headers);
         command.push_str("\r\n");
 
-        let Ok(host) = CString::new(host) else {
-            return Err("getaddrinfo() failed");
-        };
-        let Ok(port) = CString::new(port.to_string()) else {
-            return Err("getaddrinfo() failed");
-        };
-        let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-        hints.ai_family = if self.ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-        hints.ai_socktype = libc::SOCK_STREAM;
-        hints.ai_flags = libc::AI_NUMERICSERV;
-        let mut addr: *mut libc::addrinfo = std::ptr::null_mut();
-        if unsafe { libc::getaddrinfo(host.as_ptr(), port.as_ptr(), &hints, &mut addr) } != 0 {
-            return Err("getaddrinfo() failed");
-        }
-        // SAFETY: getaddrinfo succeeded, so `addr` is a valid chain with
-        // exactly one entry per the exclusive ai_family hint.
-        let (family, socktype, protocol, addr_len, sockaddr_copy) = unsafe {
-            let ai = &*addr;
-            let mut copy: libc::sockaddr_storage = std::mem::zeroed();
-            std::ptr::copy_nonoverlapping(
-                ai.ai_addr.cast::<u8>(),
-                (&mut copy as *mut libc::sockaddr_storage).cast::<u8>(),
-                ai.ai_addrlen.min(std::mem::size_of::<libc::sockaddr_storage>() as u32) as usize,
-            );
-            (ai.ai_family, ai.ai_socktype, ai.ai_protocol, ai.ai_addrlen, copy)
-        };
-        let sockfd = unsafe { libc::socket(family, socktype, protocol) };
-        unsafe { libc::freeaddrinfo(addr) };
-        if sockfd == -1 {
-            return Err("socket() failed");
-        }
-
-        // TCP_NODELAY/TCP_QUICKACK failures are ignored, like upstream.
-        let flag: c_int = 1;
-        unsafe {
-            libc::setsockopt(
-                sockfd,
-                libc::IPPROTO_TCP,
-                libc::TCP_NODELAY,
-                &flag as *const _ as *const c_void,
-                std::mem::size_of_val(&flag) as libc::socklen_t,
-            );
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            libc::setsockopt(
-                sockfd,
-                libc::IPPROTO_TCP,
-                libc::TCP_QUICKACK,
-                &flag as *const _ as *const c_void,
-                std::mem::size_of_val(&flag) as libc::socklen_t,
-            );
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.timeout > 0 {
-            // Linux: TCP_USER_TIMEOUT carries the full millisecond value.
-            unsafe {
-                libc::setsockopt(
-                    sockfd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_USER_TIMEOUT,
-                    &self.timeout as *const _ as *const c_void,
-                    std::mem::size_of_val(&self.timeout) as libc::socklen_t,
-                );
-            }
-        }
-
-        // A failed fast path is only a fallback trigger (upstream ignores
-        // tryNonThreadingFastPath's result): the traditional connect+send
-        // below runs on the same socket, and its thread failure surfaces
-        // through the closed fd at recv, like upstream.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.tfo
-            && self.send_fast_open(sockfd, &command, &sockaddr_copy, addr_len).is_ok()
-        {
-            return Ok(());
-        }
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| "getaddrinfo() failed")?
+            .find(|addr| if self.ipv6 { addr.is_ipv6() } else { addr.is_ipv4() })
+            .ok_or("getaddrinfo() failed")?;
 
         // general.multithreading defaults to true, so the connect runs in a
         // thread whose failure is reported through the closed socket, like
@@ -155,76 +78,16 @@ impl State {
         let handle = std::thread::Builder::new()
             .name("connect-and-send".into())
             .spawn(move || {
-                // SAFETY: sockfd comes straight from socket() and
-                // sockaddr_copy from the addrinfo entry.
-                if unsafe {
-                    libc::connect(
-                        sockfd,
-                        (&sockaddr_copy as *const libc::sockaddr_storage).cast(),
-                        addr_len,
-                    )
-                } == -1 {
-                    unsafe { libc::close(sockfd) };
-                    let _ = sender.send(None);
-                    return;
-                }
-                let sent = unsafe {
-                    libc::send(sockfd, command.as_ptr().cast(), command.len(), 0)
-                };
-                if sent < 0 {
-                    unsafe { libc::close(sockfd) };
-                    let _ = sender.send(None);
-                    return;
-                }
-                let _ = sender.send(Some(unsafe { TcpStream::from_raw_fd(sockfd) }));
+                let result = TcpStream::connect(addr).and_then(|stream| {
+                    let _ = stream.set_nodelay(true);
+                    let mut stream = stream;
+                    stream.write_all(command.as_bytes()).map(|()| stream)
+                });
+                let _ = sender.send(result.ok());
             })
             .map_err(|_| "connect() failed")?;
         self.status = SendStatus::Threaded(handle, receiver);
         Ok(())
-    }
-
-    /// tryNonThreadingFastPath: TCP Fast Open sends the request inside
-    /// SYN; EAGAIN/EWOULDBLOCK/EINPROGRESS mean the cookie handshake is in
-    /// progress and counts as sent, like upstream. Linux-only constants.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn send_fast_open(
-        &mut self,
-        sockfd: RawFd,
-        command: &str,
-        sockaddr: &libc::sockaddr_storage,
-        addr_len: libc::socklen_t,
-    ) -> Result<(), &'static str> {
-        let flag: c_int = 1;
-        if unsafe {
-            libc::setsockopt(
-                sockfd,
-                libc::IPPROTO_TCP,
-                libc::TCP_FASTOPEN,
-                &flag as *const _ as *const c_void,
-                std::mem::size_of_val(&flag) as libc::socklen_t,
-            )
-        } != 0
-        {
-            return Err("setsockopt(TCP_FASTOPEN) failed");
-        }
-
-        let sent = unsafe {
-            libc::sendto(
-                sockfd,
-                command.as_ptr().cast(),
-                command.len(),
-                libc::MSG_FASTOPEN | libc::MSG_NOSIGNAL,
-                std::ptr::from_ref(sockaddr).cast(),
-                addr_len,
-            )
-        };
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if sent > 0 || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::EINPROGRESS {
-            self.status = SendStatus::Ready(unsafe { TcpStream::from_raw_fd(sockfd) });
-            Ok(())
-        } else {
-            Err("sendto() failed")
-        }
     }
 
     /// ffNetworkingRecvHttpResponse: the whole framed response, headers
@@ -235,7 +98,6 @@ impl State {
             &mut self.status,
             SendStatus::Failed,
         ) {
-            SendStatus::Ready(stream) => Some(stream),
             SendStatus::Threaded(handle, receiver) => {
                 // ffThreadJoin with the request's timeout: a timeout kills
                 // the process through the SIGTERM handler upstream.
@@ -257,41 +119,17 @@ impl State {
             return Err("ffNetworkingSendHttpRequest() failed");
         };
 
-        let fd = stream.as_raw_fd();
-
-        // A larger receive buffer replaces small repeated receives.
-        let rcvbuf: c_int = 64 * 1024;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &rcvbuf as *const _ as *const c_void,
-                std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
-            );
-        }
+        let mut stream = stream;
 
         // The timeout must be enforced by the socket on every read: a
         // server that sends a partial response and stalls would otherwise
         // block the loop forever.
         if self.timeout > 0 {
-            let timev = libc::timeval {
-                tv_sec: (self.timeout / 1000) as _,
-                tv_usec: ((self.timeout % 1000) * 1000) as _,
-            };
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    &timev as *const _ as *const c_void,
-                    std::mem::size_of_val(&timev) as libc::socklen_t,
-                );
-            }
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(self.timeout as u64)));
         }
 
         // Tell the server we are done writing; failure is not critical.
-        unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+        let _ = stream.shutdown(std::net::Shutdown::Write);
 
         let mut buffer: Vec<u8> = Vec::with_capacity(4096);
         let mut content_length: usize = 0;
@@ -299,7 +137,7 @@ impl State {
         let mut chunked = false;
 
         loop {
-            // `Content-Length` may be absent (chunked responses), so the
+            // Content-Length may be absent (chunked responses), so the
             // buffer grows on demand instead of silently truncating. The
             // reserve overshoots the 1MB mark so a response larger than
             // the cap is caught on the next full-buffer pass.
@@ -310,36 +148,25 @@ impl State {
                 buffer.reserve(MAX_RESPONSE_SIZE - buffer.len());
             }
 
-            // With a known length, ask for exactly the remainder so
-            // MSG_WAITALL returns once the response is complete; without
-            // one, read whatever arrived and let the framing checks stop
-            // the loop.
+            // With a known length, ask for exactly the remainder so the
+            // loop stops once the response is complete; without one,
+            // read whatever arrived and let the framing checks stop it.
             let mut want = buffer.capacity() - buffer.len();
-            let mut flags = 0;
             if content_length > 0 && header_end > 0 {
                 let remaining = header_end + 4 + content_length - buffer.len();
                 if remaining < want {
                     want = remaining;
                 }
-                flags = libc::MSG_WAITALL;
             }
 
-            let received = unsafe {
-                libc::recv(
-                    fd,
-                    buffer.as_mut_ptr().add(buffer.len()).cast(),
-                    want,
-                    flags,
-                )
+            let mut chunk = [0u8; 8192];
+            let take = want.min(8192);
+            let received = match stream.read(&mut chunk[..take]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
             };
-            if received <= 0 {
-                // Connection closed or reception failed; the partial
-                // buffer decides the outcome below.
-                break;
-            }
-            let received = received as usize;
-            let new_len = buffer.len() + received;
-            unsafe { buffer.set_len(new_len) };
+            buffer.extend_from_slice(&chunk[..received]);
+
 
             if header_end == 0
                 && let Some(position) = find_subslice(&buffer, b"\r\n\r\n")
