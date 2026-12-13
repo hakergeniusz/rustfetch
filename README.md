@@ -143,25 +143,36 @@ line — byte-for-byte identical to HyFetch 2.1.1.
   etc. expand through the prebuilt-key layouts.
 - **`--gen-config`**, `--format json`, `--pipe`, watch mode, key languages,
   per-module formatters, image-protocol logos, spin logo and zsh completion.
-- **Fast**: no subprocesses in the hot path; reads procfs/sysfs/DMI directly.
+- **Fast**: the core modules read procfs/sysfs/DMI directly with no
+  subprocesses and no unsafe code. A few desktop modules (GNOME settings,
+  D-Bus media/devices, Vulkan/OpenGL/OpenCL/Codec/NVML/ZFS info) shell out
+  to their standard tools (gsettings, gdbus, vulkaninfo, eglinfo, clinfo,
+  vainfo, nvidia-smi, zpool) instead of linking those libraries in-process.
 
 ---
 
 ## 📊 Benchmarks
 
-`hyperfine` (5 warmup / 20 runs), same machine, `--pipe` where supported.
+`hyperfine` (5 warmup / 50 runs), same machine, `--pipe` where supported.
 Lower is better. Full script: [`scripts/compare-tools.sh`](scripts/compare-tools.sh).
+Measured 2026-12-13 on a heavily loaded shared host (load average ~18), so
+absolute numbers are inflated for every tool; the ordering and the memory
+column are the reliable part. The wall-time gap to fastfetch is the price
+of the unsafe-free rewrite: GNOME-session modules now spawn gsettings/
+gdbus subprocesses (~10 ms) where fastfetch links the libraries in-process.
+The subprocess-free core itself (e.g. `--structure Separator`) runs in
+under 1 ms.
 
-![Wall time benchmark: rustfetch 4.7 ms, fastfetch 10.6 ms, hyfetch 8.7 ms, neofetch 248.4 ms](docs/bench-walltime.svg)
+![Wall time benchmark: rustfetch 65.2 ms, fastfetch 57.8 ms, hyfetch 66.6 ms, neofetch 1528.3 ms](docs/bench-walltime.svg)
 
-![Peak memory benchmark: rustfetch 7.3 MiB, fastfetch 12.2 MiB, hyfetch 7.5 MiB, neofetch 19.3 MiB](docs/bench-memory.svg)
+![Peak memory benchmark: rustfetch 7.5 MiB, fastfetch 9.5 MiB, hyfetch 12.0 MiB, neofetch 32.8 MiB](docs/bench-memory.svg)
 
 | Tool | Wall time | Memory | vs rustfetch |
 |---|---:|---:|---|
-| **rustfetch 0.2.9** | **4.7 ms ± 0.3** | **7.3 MiB** | — |
-| fastfetch 2.71.0 | 10.6 ms ± 0.5 | 12.2 MiB | 2.2× slower, 1.7× RAM |
-| hyfetch 2.1.1 | 8.7 ms ± 0.5 | 7.5 MiB | 1.8× slower, +3% RAM |
-| neofetch 7.1.0 | 248.4 ms ± 9.8 | 19.3 MiB | 52.5× slower, 2.6× RAM |
+| **rustfetch 0.2.9** | **65.2 ms ± 23.3** | **7.5 MiB** | — |
+| fastfetch 2.71.0 | 57.8 ms ± 22.1 | 9.5 MiB | 0.9× (within noise), 1.3× RAM |
+| hyfetch 2.1.1 | 66.6 ms ± 43.2 | 12.0 MiB | 1.0× (within noise), 1.6× RAM |
+| neofetch 7.1.0 | 1528.3 ms ± 1233.1 | 32.8 MiB | 23× slower, 4.4× RAM |
 
 > Neofetch was removed from Arch's repos; the benchmark runs its upstream
 > standalone shell script from RAM rather than installing it system-wide.

@@ -205,6 +205,28 @@ provide:
 
 If you need full parity, use the Linux build (native or in a VM/WSL).
 
+### Linux build implementation notes
+
+The Linux (root) crate contains **no unsafe code** (`#![forbid(unsafe_code)]`
+in `src/main.rs`, and the same in the PTY test harnesses). System access goes
+through safe wrappers (std, rustix, signal-hook) or, where no safe API exists,
+subprocess tools that ship with the respective stacks: `gsettings`/`dconf`
+(desktop settings), `gdbus` (D-Bus properties/media/bluetooth), `vulkaninfo`,
+`eglinfo`/`glxinfo`, `clinfo`, `vainfo`, `nvidia-smi` and `zpool`. When a tool
+is absent the corresponding module reports upstream's library-load error
+string. Costs and known degradations:
+
+- GNOME default runs spawn ~3 short-lived tools (~10 ms total); the
+  subprocess-free core modules run in about 1 ms.
+- Brightness covers kernel backlights only (no DDC/CI external monitors),
+  Camera reports names without resolution/colorspace (no V4L2 ioctl),
+  Wi-Fi keeps nl80211 fields (no wireless-extensions fallback), Sound
+  needs a running PulseAudio/PipeWire server (no ALSA ioctl fallback),
+  and OpenCL device ids are sequential indexes instead of device handles
+  (invisible in practice: upstream's are ASLR heap addresses).
+- The Windows/macOS/FreeBSD ports and the Windows EXE installer still use
+  raw FFI; the unsafe-free policy currently covers the root crate only.
+
 ---
 
 ## Verify locally
