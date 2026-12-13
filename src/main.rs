@@ -1,5 +1,10 @@
 //! rustfetch: fastfetch, rewritten in Rust.
 
+// The crate is maintained unsafe-free: every FFI boundary goes through
+// safe wrappers (std, rustix, signal-hook) or subprocess tools, so new
+// raw FFI calls are a compile error here rather than a review habit.
+#![forbid(unsafe_code)]
+
 mod cli;
 mod config;
 // CPUID and its libcpuid tables only apply to 64-bit x86. On the 32-bit
@@ -59,7 +64,7 @@ static CURSOR_RESTORE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Console restore on SIGINT/SIGTERM/SIGQUIT, mirroring init.c's
 /// exitSignalHandler: write the pending resets straight to stdout and
 /// exit(0). Runs on a signal-hook iterator thread instead of inside a
-/// raw signal handler, so no unsafe code is needed and stdio locks are
+/// raw signal handler, so no raw FFI call is needed and stdio locks are
 /// not held across the restore writes (the process exits right after,
 /// like upstream, without flushing Rust's buffered writers).
 #[cfg(unix)]

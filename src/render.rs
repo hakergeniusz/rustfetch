@@ -673,9 +673,7 @@ pub fn print(
                             dump.push(b'\n');
                         }
                         dump.extend(std::iter::repeat_n(b'\n', opts.padding_bottom as usize));
-                        unsafe {
-                            libc::write(libc::STDOUT_FILENO, dump.as_ptr().cast(), dump.len());
-                        }
+                        let _ = rustix::io::write(std::io::stdout().as_fd(), &dump);
                     }
                     let (rows, stats) = next_round();
                     let mut cursor = StatCursor { entries: &stats, next: 0, stat: instance.stat };

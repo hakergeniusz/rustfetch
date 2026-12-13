@@ -810,7 +810,7 @@ mod tests {
         assert_eq!(render_const("{$0}|{$+1}|{$-1}|{$-3}|{$1x}"), "{$0}|k0|k1|{$-3}|{$1x}");
         // No digits: an environment variable. Unset names stay verbatim.
         // (Use a variable the test process certainly has; mutating the
-        // environment needs unsafe set_var in edition 2024.)
+        // environment needs the raw edition-2024 setter.)
         let (env_name, env_value) = ["HOME", "PATH", "USER"]
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| (*name, v)))
