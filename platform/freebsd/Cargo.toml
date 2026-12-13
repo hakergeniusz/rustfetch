@@ -1,6 +1,6 @@
 [package]
 name = "rustfetch"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 description = "A fastfetch- and hyfetch-inspired system information tool - native FreeBSD build"
 license = "MIT"

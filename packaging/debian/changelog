@@ -1,3 +1,24 @@
+rustfetch (0.2.11-1) unstable; urgency=medium
+
+  * Parity retargeted from fastfetch 2.71.0 to 2.72.0: PhysicalMemory
+    reads udev's DMI database (/run/udev/data/+dmi:id) with the SMBIOS
+    walk as fallback; PhysicalDisk gains opt-in health=true detection
+    (NVMe wear and critical warnings, ATA SMART failing state via
+    udisks2) with the {health}/{percent-used}/{available-spare}/
+    {critical-warning} format args; GPU names resolve from the NVIDIA
+    driver's procfs Model line and udev's hwdb before pci.ids, and
+    RedHat Virtio GPUs report as integrated; the sysfs-DRM Display path
+    applies valid EDID data (name, preferred timing, physical size,
+    HDR status, manufacture date, serial) like upstream 2.72.
+  * pwsh/pwsh-preview shell version detection ($POWERSHELL_VERSION,
+    else --version output); CuerdOS logo refreshed, Turkish logo
+    removed (547 builtins).
+  * Fixes: Disk by-label names follow symlinks to the device inode,
+    Users utmp times read the on-disk 32-bit sec/usec pair, and
+    terminal tty detection ignores non-device fd targets.
+
+ -- hakergeniusz <hakergeniusz@users.noreply.github.com>  Sun, 13 Dec 2026 13:47:24 +0100
+
 rustfetch (0.2.10-1) unstable; urgency=medium
 
   * Android: OS, Host, CPU, Board and BIOS now read from bionic system
