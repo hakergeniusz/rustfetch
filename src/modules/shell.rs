@@ -138,6 +138,16 @@ fn version_spawn_last(path: &str) -> Option<String> {
     first.split_whitespace().next_back().map(str::to_string)
 }
 
+/// getShellVersionPwsh: $POWERSHELL_VERSION when set (even empty,
+/// upstream then does not spawn), else the `--version` output's last
+/// token. Upstream 2.72 also dispatches `pwsh-preview` here.
+fn pwsh_version(exe: Option<&str>, env: Option<String>) -> Option<String> {
+    if let Some(version) = env {
+        return Some(version);
+    }
+    exe.and_then(version_spawn_last)
+}
+
 /// Per-shell version resolution, mirroring fastfetch's dispatch (keyed on
 /// the exe name). Port more getters as needed.
 fn shell_version(exe_name: &str, exe: Option<&str>) -> Option<String> {
@@ -152,6 +162,10 @@ fn shell_version(exe_name: &str, exe: Option<&str>) -> Option<String> {
             extract_bash_version,
         )
         .or_else(|| version_spawn_last(exe)),
+        ("pwsh" | "pwsh-preview", exe) => pwsh_version(
+            exe,
+            std::env::var_os("POWERSHELL_VERSION").map(|value| value.to_string_lossy().into_owned()),
+        ),
         _ => None,
     }
 }
@@ -213,7 +227,7 @@ pub fn json(_instance: &Instance) -> JsonOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_bash_version, extract_zsh_version};
+    use super::{extract_bash_version, extract_zsh_version, pwsh_version};
 
     #[test]
     fn extracts_embedded_versions() {
@@ -228,5 +242,14 @@ mod tests {
             Some("5.2.26".to_string())
         );
         assert_eq!(extract_bash_version("no marker here"), None);
+    }
+
+    #[test]
+    fn pwsh_version_env_wins_over_spawn() {
+        // $POWERSHELL_VERSION short-circuits the `--version` spawn, even
+        // when empty or when there is no exe to spawn.
+        assert_eq!(pwsh_version(None, Some("7.4.6".to_string())).as_deref(), Some("7.4.6"));
+        assert_eq!(pwsh_version(Some("/nonexistent/pwsh"), Some(String::new())).as_deref(), Some(""));
+        assert_eq!(pwsh_version(None, None), None);
     }
 }
