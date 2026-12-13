@@ -10,9 +10,9 @@ difference in stdout, stderr or exit status.
 ```sh
 curl -fsSL -o /tmp/fastfetch.tar.gz \
   https://github.com/fastfetch-cli/fastfetch/releases/download/2.72.0/fastfetch-linux-amd64.tar.gz
-mkdir -p /tmp/fastfetch-271
-tar -xzf /tmp/fastfetch.tar.gz -C /tmp/fastfetch-271
-export RUSTFETCH_FASTFETCH=/tmp/fastfetch-271/fastfetch-linux-amd64/usr/bin/fastfetch
+mkdir -p /tmp/fastfetch-272
+tar -xzf /tmp/fastfetch.tar.gz -C /tmp/fastfetch-272
+export RUSTFETCH_FASTFETCH=/tmp/fastfetch-272/fastfetch-linux-amd64/usr/bin/fastfetch
 cargo test --test fastfetch_parity
 ```
 
@@ -36,11 +36,16 @@ rustfetch is launched with `RUSTFETCH_PARITY_VERSION=1`.
 | Test | Coverage |
 |---|---|
 | `every_builtin_distro_logo_matches_in_pipe_mode` | All built-in logos, including the distro logos (Arch, Ubuntu, Debian, Fedora, Alpine, NixOS, etc.), in pipe mode |
-| `environment_matrix_matches_in_pipe_and_json_modes` | 12 environments (locale, terminal, color depth, timezone, SSH, CI, desktop session, shell) in pipe and JSON modes |
+| `environment_matrix_matches_in_pipe_and_json_modes` | 18 environments (locale, terminal, color depth, timezone, SSH, CI, desktop session, shell, COLUMNS/LINES, TERM_PROGRAM) in pipe and JSON modes |
+| `terminal_emulator_environments_match` | 40 terminal-emulator scenarios (`TERM` values, `TERM_PROGRAM`/`LC_TERMINAL` + versions, KITTY_*/WT_*/ConEmu/ALACRITTY_*/KONSOLE/GNOME_TERMINAL env fallbacks, SSH_TTY) for the Terminal module in pipe and JSON |
+| `shell_environments_match` | 12 `SHELL` env scenarios (bash, zsh, fish, sh, dash, ksh, nu, xonsh, pwsh, pwsh-preview, `POWERSHELL_VERSION`, `FFTS_IGNORE_PARENT`) for the Shell module in pipe and JSON |
+| `shell_launchers_match` | Both binaries launched from inside real shells (sh, bash, zsh, dash, ksh, mksh, fish when installed), with and without `FFTS_IGNORE_PARENT`; missing shells are skipped |
+| `columns_env_matches_in_pipe_mode` | `COLUMNS` from 1 to 500 and `LINES` combinations in pipe mode |
 | `distro_logo_color_overrides_match_across_environments` | `--logo-color-1`/`--logo-color-2` on five distro logos under four environments |
 | `pty_output_matches_at_multiple_widths_and_terminals` | Raw PTY bytes at 20, 40, 80, 120 and 200 columns with xterm-256color, dumb, `NO_COLOR=1` and truecolor |
-| `distro::distro_identities_match_in_pipe_and_json_modes` | 12 real distro identities (Ubuntu, Debian, Fedora, Arch, Alpine, Linux Mint, openSUSE, Gentoo, Void, NixOS, RHEL, Manjaro) in pipe and JSON |
-| `distro::ubuntu_flavours_match_with_xdg_config_dirs` | Kubuntu, Xubuntu and Ubuntu MATE identities via `XDG_CONFIG_DIRS` |
+| `pty::pty_output_matches_at_many_sizes` | Raw PTY bytes and exit status at 27 sizes (1-300 columns, 1-100 rows), plus small-logo, Ubuntu-logo, top-position and multi-module variants |
+| `distro::distro_identities_match_in_pipe_and_json_modes` | 34 real distro identities (Ubuntu and flavours, Debian, Fedora, Arch and its derivatives EndeavourOS/Garuda/CachyOS/Artix/Manjaro, Alpine, Linux Mint, openSUSE Leap+Tumbleweed, Rocky, AlmaLinux, CentOS, Amazon, RHEL, Gentoo, Void, NixOS, elementary, Pop!_OS, Zorin, Solus, Mageia, Devuan, Raspbian, Slackware, MX, Armbian, Linux Lite, Rhino, VanillaOS) in pipe, JSON and small-logo modes |
+| `distro::ubuntu_flavours_match_with_xdg_config_dirs` | Kubuntu, Xubuntu, Ubuntu MATE, Lubuntu, Ubuntu Studio (plasma), Ubuntu Budgie, Ubuntu Cinnamon, Ubuntu Unity and Ubuntu Sway identities via `XDG_CONFIG_DIRS` |
 
 The distro tests mount a tmpfs over `/etc` inside a private user namespace and
 copy a fixture `os-release` into it, so both binaries see a fake distro instead
@@ -51,10 +56,13 @@ Fixtures live in `tests/fixtures/os-release/`. If `unshare -Urm` is unavailable
 or forbidden, those tests print a skip message and pass; add the missing
 fixture rather than weakening the assertion.
 
-The comparisons use the deterministic `Separator` module and an explicit logo,
-so live system values cannot drift between the two invocations. Terminal width
-is set with `TIOCSWINSZ` on a real PTY, and output is read from the master until
-the child exits; this exercises the same code path a user sees in a terminal.
+The comparisons use deterministic modules (Separator, OS, Kernel, Terminal,
+Shell) and explicit logos, so live system values cannot drift between the two
+invocations. Terminal width and height are set with `TIOCSWINSZ` on a real PTY,
+and output is read from the master until the child exits; this exercises the
+same code path a user sees in a terminal. Reference-free shape invariants for
+the same terminal/shell/COLUMNS inputs also run without fastfetch in
+`tests/environment_invariants.rs`.
 
 ## CI
 
@@ -68,8 +76,10 @@ always run as the normal user.
 
 ## Adding a case
 
-Add an entry to `ENVIRONMENTS` for a new environment variable combination, or
-append a logo/color pair to the dedicated test. Keep to stable modules: a case
+Add an entry to `ENVIRONMENTS`, `TERMINAL_ENVIRONMENTS` or `SHELL_ENVIRONMENTS`
+for a new environment variable combination, a fixture file under
+`tests/fixtures/os-release/` for a new distro identity, or append a
+logo/color pair to the dedicated test. Keep to stable modules: a case
 that prints uptime, temperatures or disk usage would be flaky even when both
 binaries are correct. If a new case needs a different terminal size or a new
 `TERM` value, extend the PTY test matrix rather than adding sleeps.

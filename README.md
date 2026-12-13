@@ -5,6 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Linux-yellow?logo=linux)](https://kernel.org/)
 [![Version](https://img.shields.io/badge/version-0.2.11-brightgreen)](https://github.com/hakergeniusz/rustfetch/releases)
 [![fastfetch parity](https://img.shields.io/badge/output-parity%20%F0%9F%92%9E%20fastfetch%202.72.0-purple)](https://github.com/fastfetch-cli/fastfetch)
+[![DeepWiki](https://img.shields.io/badge/DeepWiki-rustfetch-blue)](https://deepwiki.com/hakergeniusz/rustfetch)
 
 > A **fastfetch-** and **hyfetch-inspired** system information tool, written in Rust.
 > Fastfetch's output fidelity, HyFetch's pride flags, ~4 ms startup, one static binary.
@@ -128,9 +129,9 @@ line — byte-for-byte identical to HyFetch 2.1.1.
   this pins the upstream version string, forces fastfetch's
   `disableLinewrap=false` default so overlong lines are left to the terminal
   instead of being cut, and switches the Display module to fastfetch's
-  sysfs-DRM detection. Automated comparisons cover every distro logo, 12 real
-  distro identities, 12 locale/terminal/session environments and raw PTY
-  output from 20 to 200 columns; see
+  sysfs-DRM detection. Automated comparisons cover every distro logo, 34 real
+  distro identities, terminal-emulator and shell environment matrices, real
+  shell launchers, and raw PTY output from 1 to 300 columns; see
   [parity testing](docs/fastfetch-parity-testing.md). Normal invocations keep
   rustfetch's own defaults (including cutting overlong lines).
 - **Format-args engine** — every module's custom `format` string supports
@@ -223,6 +224,17 @@ Only dependency: `libc`. GPU detection reads `pci.ids` (Arch: `hwdata`,
 Debian: `pci.ids`); GNOME display detection uses `gdbus`.
 
 ---
+
+## 📚 Documentation
+
+- [DeepWiki](https://deepwiki.com/hakergeniusz/rustfetch) - an AI-generated
+  wiki for this repository: architecture and module system overviews,
+  configuration, platform ports and the fastfetch parity design.
+- [`docs/`](docs/) - the canonical project docs: platform support matrix,
+  parity testing guide, and the per-platform build/install guides
+  (Termux/Android, FreeBSD, Windows, macOS).
+- [`packaging/README.md`](packaging/README.md) - installers and packaging
+  (`.deb`, `.rpm`, Arch PKGBUILDs, release tarballs).
 
 ## 🙏 Credits
 
