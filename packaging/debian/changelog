@@ -1,3 +1,24 @@
+rustfetch (0.2.10-1) unstable; urgency=medium
+
+  * Android: OS, Host, CPU, Board and BIOS now read from bionic system
+    properties (ro.build.*, ro.product.*), matching the Android logo and
+    device identity the way fastfetch does on Termux.
+  * Remove unsafe code from the root crate (deny lint, one quarantined
+    libgio settings module): syscalls/ioctls replaced by rustix and std,
+    and the dlopen-based modules (D-Bus, Vulkan, OpenGL, OpenCL, Codec,
+    NVML, ZFS) now query their standard tools (gdbus, vulkaninfo, eglinfo,
+    clinfo, vainfo, nvidia-smi, zpool) with upstream error strings kept.
+    Brightness/Camera/Wi-Fi/Sound lose only their ioctl-only extras
+    (DDC/CI, V4L2 formats, wireless extensions, ALSA fallback).
+  * Output parity: bare Custom modules render an empty JSON result like
+    upstream; automated comparisons now cover 12 real distro identities
+    and Ubuntu flavours via fixture os-release files.
+  * Performance: GNOME default runs spawn two gdbus calls (~5 ms); the
+    subprocess-free core is unchanged at about 1 ms. Peak memory in a
+    GNOME session is ~11 MiB due to in-process libgio settings reads.
+
+ -- hakergeniusz <hakergeniusz@users.noreply.github.com>  Sun, 13 Dec 2026 11:00:00 +0100
+
 rustfetch (0.2.9-1) unstable; urgency=medium
 
   * Fix disk detection hanging on unresponsive network mounts: statvfs/statx

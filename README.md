@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-yellow?logo=linux)](https://kernel.org/)
-[![Version](https://img.shields.io/badge/version-0.2.9-brightgreen)](https://github.com/hakergeniusz/rustfetch/releases)
+[![Version](https://img.shields.io/badge/version-0.2.10-brightgreen)](https://github.com/hakergeniusz/rustfetch/releases)
 [![fastfetch parity](https://img.shields.io/badge/output-parity%20%F0%9F%92%9E%20fastfetch%202.71.0-purple)](https://github.com/fastfetch-cli/fastfetch)
 
 > A **fastfetch-** and **hyfetch-inspired** system information tool, written in Rust.
@@ -168,7 +168,7 @@ subprocess-free core itself (e.g. `--structure Separator`) runs in under
 
 | Tool | Wall time | Memory | vs rustfetch |
 |---|---:|---:|---|
-| **rustfetch 0.2.9** | **14.8 ms ± 1.5** | **11.3 MiB** | — |
+| **rustfetch 0.2.10** | **14.8 ms ± 1.5** | **11.3 MiB** | — |
 | fastfetch 2.71.0 | 10.7 ms ± 2.9 | 9.4 MiB | 1.4× faster, 0.8× RAM |
 | hyfetch 2.1.1 | 13.8 ms ± 1.2 | 12.1 MiB | 1.1× faster, 1.1× RAM |
 | neofetch 7.1.0 | 310.2 ms ± 7.3 | 32.8 MiB | 21× slower, 2.9× RAM |
