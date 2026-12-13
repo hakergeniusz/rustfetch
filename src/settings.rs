@@ -94,6 +94,31 @@ fn get_dconf(schema_with_path: &str, key: &str) -> Option<String> {
     parse_variant_text(&output)
 }
 
+/// Every key of a (non-relocatable) schema via one list-recursively
+/// spawn, which costs about the same as a single get. Empty when the
+/// tool or schema is unavailable; callers fall back to per-key reads.
+pub fn get_all(schema: &str) -> Vec<(String, String)> {
+    let Some(output) = run_tool("gsettings", &["list-recursively", schema]) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for line in output.lines() {
+        // Lines are "schema key value" with the value the rest of the line.
+        let mut tokens = line.split_whitespace();
+        let _schema = tokens.next();
+        let Some(key) = tokens.next() else {
+            continue;
+        };
+        let trimmed = line.trim_start();
+        let after_schema = trimmed.strip_prefix(_schema.unwrap_or("")).unwrap_or("").trim_start();
+        let value_text = after_schema.strip_prefix(key).unwrap_or("").trim();
+        if let Some(value) = parse_variant_text(value_text) {
+            result.push((key.to_string(), value));
+        }
+    }
+    result
+}
+
 /// ffSettingsGetGnome: GSettings when available, dconf otherwise.
 pub fn get(schema_with_path: &str, key: &str) -> Option<String> {
     get_gsettings(schema_with_path, key).or_else(|| get_dconf(schema_with_path, key))

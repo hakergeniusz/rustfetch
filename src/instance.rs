@@ -148,8 +148,10 @@ pub struct Instance {
     /// config-then-CLI in main.rs. Read by the crate::format formatters.
     pub display_format: DisplayFormat,
     /// Memoized GSettings/dconf reads per (schema, key), filled lazily by the
-    /// GTK modules. A Mutex because modules run in parallel threads.
-    pub gnome_settings: Mutex<HashMap<String, Option<String>>>,
+    /// GTK modules. Shared across clones (Arc) because each read spawns a
+    /// gsettings/dconf subprocess; module threads block on the same lock
+    /// and then hit the cache instead of spawning.
+    pub gnome_settings: std::sync::Arc<Mutex<HashMap<String, Option<String>>>>,
     /// A color-parse exit(479) deferred out of the common-args parse:
     /// upstream parses lazily at each module's print, so earlier modules
     /// keep printing before the abort. collect() stops collecting and the
@@ -186,7 +188,7 @@ impl Clone for Instance {
             display_format: self.display_format.clone(),
             player_name: self.player_name.clone(),
             title_fqdn: Cell::new(self.title_fqdn.get()),
-            gnome_settings: Mutex::new(self.gnome_settings.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            gnome_settings: self.gnome_settings.clone(),
             pending_exit: self.pending_exit.clone(),
         }
     }
@@ -251,7 +253,7 @@ impl Instance {
             display,
             display_format,
             ff_started: Cell::new(false),
-            gnome_settings: Mutex::new(HashMap::new()),
+            gnome_settings: std::sync::Arc::new(Mutex::new(HashMap::new())),
             logo_colors: OnceLock::new(),
             pending_exit: std::cell::RefCell::new(None),
         }

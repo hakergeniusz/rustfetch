@@ -37,14 +37,38 @@ impl GtkVersions {
 /// Reads one key from a GSettings schema (or "schema:path" relocatable
 /// form), unquoting string values, memoized per (schema, key).
 pub fn get(instance: &Instance, schema: &str, key: &str) -> Option<String> {
-    let mut cache = instance.gnome_settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache_key = format!("{schema}\x1f{key}");
-    if let Some(value) = cache.get(&cache_key) {
-        return value.clone();
+    {
+        let cache = instance.gnome_settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = cache.get(&cache_key) {
+            return value.clone();
+        }
     }
+    // Spawn outside the lock: concurrent module threads may duplicate a
+    // first read, but serializing on the lock would queue every module
+    // behind each gsettings/dconf spawn.
     let value = crate::settings::get(schema, key);
-    cache.insert(cache_key, value.clone());
-    value
+    let mut cache = instance.gnome_settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.entry(cache_key).or_insert_with(|| value.clone()).clone()
+}
+
+/// Prime the cache with the whole desktop-interface schema in one
+/// list-recursively spawn (about the cost of one get), so the four GTK
+/// interface keys below need no per-key spawns in the common case.
+fn prime_interface_cache(instance: &Instance) {
+    // Execute-once across module threads: concurrent callers block here
+    // until the single list-recursively spawn has filled the cache,
+    // instead of each racing into its own per-key spawns.
+    static PRIMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    PRIMED.get_or_init(|| {
+        let all = crate::settings::get_all("org.gnome.desktop.interface");
+        let mut cache = instance.gnome_settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (key, value) in all {
+            cache
+                .entry(format!("org.gnome.desktop.interface\x1f{key}"))
+                .or_insert(Some(value));
+        }
+    });
 }
 
 /// fastfetch's ffParseGTK: joins the per-version values with [GTKN] tags,
@@ -95,6 +119,7 @@ pub fn parse_gtk(gtk2: Option<&str>, gtk3: Option<&str>, gtk4: Option<&str>) -> 
 /// desktop settings daemon fills each result first, config files only fill
 /// the still-empty fields.
 pub fn detect(instance: &Instance) -> GtkVersions {
+    prime_interface_cache(instance);
     let theme = get(instance, "org.gnome.desktop.interface", "gtk-theme");
     let icons = get(instance, "org.gnome.desktop.interface", "icon-theme");
     let font = get(instance, "org.gnome.desktop.interface", "font-name");
