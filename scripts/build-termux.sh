@@ -125,7 +125,7 @@ else
     ff_ver="$("$ff" --version 2>/dev/null | head -n 1 || true)"
     printf '    rustfetch: %s\n' "$scratch/rustfetch.pipe"
     printf '    fastfetch: %s (%s)\n' "$scratch/fastfetch.pipe" "$ff_ver"
-    printf 'NOTE: this device ships fastfetch 2.67.1, not the 2.71.0 used as the\n'
+    printf 'NOTE: this device ships fastfetch 2.67.1, not the 2.72.0 used as the\n'
     printf '      parity reference. Structural differences are expected; a non-empty\n'
     printf '      diff is normal and is NOT a rustfetch regression.\n'
     if diff -u "$scratch/fastfetch.pipe" "$scratch/rustfetch.pipe" > "$scratch/diff.txt" 2>&1; then
@@ -137,7 +137,7 @@ else
 
     # OS identity rows are read from Android system properties by BOTH
     # binaries, and that upstream code did not change between 2.67.1 and
-    # 2.71.0, so these rows must match byte-for-byte. A difference here is a
+    # 2.72.0, so these rows must match byte-for-byte. A difference here is a
     # real rustfetch regression, unlike the full-output diff above. CPU is
     # excluded on purpose: upstream expands raw SoC codes to marketing
     # names (Snapdragon/Dimensity/Exynos tables) which rustfetch does not

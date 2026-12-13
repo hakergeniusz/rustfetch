@@ -7,7 +7,7 @@ reproducible driver is [`scripts/build-termux.sh`](../scripts/build-termux.sh);
 the optional [`termux.yml`](../.github/workflows/termux.yml) workflow only
 type-checks the Android target in CI.
 
-The desktop parity target is fastfetch **2.71.0**. The Termux device described
+The desktop parity target is fastfetch **2.72.0**. The Termux device described
 here has fastfetch **2.67.1**, so output will differ structurally - see
 [Compare with Termux fastfetch](#compare-with-termux-fastfetch).
 
@@ -135,7 +135,7 @@ Set `RUSTFETCH_FASTFETCH=/path/to/fastfetch` if you want the script to use a
 different binary.
 
 Expect a **non-empty full diff**. The 2.67.1 build emits a different module set
-and different key names than the 2.71.0 reference this project mirrors, and
+and different key names than the 2.72.0 reference this project mirrors, and
 upstream reworked the Android Battery/Display/DE detection around Binder IPC
 after 2.67.1, so changed rows and missing/new fields are normal there and are
 not rustfetch regressions.
@@ -143,7 +143,7 @@ not rustfetch regressions.
 One part is gated, though: the script also compares just
 `OS:Host:Board:BIOS` with `--logo none`. Both binaries read those rows from
 Android system properties, and that upstream code did not change between
-2.67.1 and 2.71.0, so those rows must come out **byte-identical**. The script
+2.67.1 and 2.72.0, so those rows must come out **byte-identical**. The script
 prints `OS/Host/Board/BIOS parity: PASS` or `DIFF` and exits non-zero on DIFF.
 CPU is deliberately excluded from the gate: upstream expands raw SoC codes
 (Snapdragon/Dimensity/Exynos marketing names) while rustfetch prints the raw
@@ -178,13 +178,13 @@ truncated:
   exactly like upstream `os_android.c`/`host_android.c`. These rows match
   the device's fastfetch byte-for-byte; the build script gates them.
 - **Battery, Display, DE and WM still differ.** `/sys/class/power_supply` is
-  closed to app UIDs and there is no `/sys/class/dmi`, while upstream 2.71.0
+  closed to app UIDs and there is no `/sys/class/dmi`, while upstream 2.72.0
   reads battery and display data over Binder IPC (SurfaceFlinger and friends,
   reworked after 2.67.1). Expect those rows to be empty or different on
   device; they are known gaps, not regressions. CPU names also differ when
   upstream's SoC marketing-name tables kick in.
 - **Not a parity target.** Byte-for-byte parity is only claimed for desktop
-  Linux with fastfetch 2.71.0. Android output is best-effort.
+  Linux with fastfetch 2.72.0. Android output is best-effort.
 
 ## Troubleshooting
 

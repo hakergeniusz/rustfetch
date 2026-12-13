@@ -1,5 +1,5 @@
 //! Parity mode: make rustfetch behave exactly like the pinned fastfetch
-//! reference (2.71.0) instead of applying rustfetch's own ergonomic defaults.
+//! reference (2.72.0) instead of applying rustfetch's own ergonomic defaults.
 //!
 //! Enabled by `RUSTFETCH_PARITY_VERSION` (the same switch that already pins
 //! the version string in `cli.rs`). Current overrides:

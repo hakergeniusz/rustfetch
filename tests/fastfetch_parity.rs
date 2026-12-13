@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 #![cfg(target_os = "linux")]
-//! Byte-for-byte output parity against the reference fastfetch 2.71.0.
+//! Byte-for-byte output parity against the reference fastfetch 2.72.0.
 //!
 //! The comparison is possible only on Linux and only when the exact reference
 //! version is available. Set `RUSTFETCH_FASTFETCH` to the binary path, or place
@@ -18,14 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-const REFERENCE_VERSION: &str = "2.71.0";
+const REFERENCE_VERSION: &str = "2.72.0";
 const BIN: &str = env!("CARGO_BIN_EXE_rustfetch");
 
 struct Reference {
     path: PathBuf,
 }
 
-/// Locate a fastfetch binary whose `--version-raw` is exactly 2.71.0.
+/// Locate a fastfetch binary whose `--version-raw` is exactly 2.72.0.
 fn reference() -> Option<&'static Reference> {
     static FOUND: OnceLock<Option<Reference>> = OnceLock::new();
     FOUND
@@ -65,7 +65,7 @@ macro_rules! reference_or_skip {
             Some(reference) => reference,
             None => {
                 eprintln!(
-                    "skipping fastfetch 2.71.0 parity test; set RUSTFETCH_FASTFETCH to a \
+                    "skipping fastfetch 2.72.0 parity test; set RUSTFETCH_FASTFETCH to a \
                      matching binary to enable it"
                 );
                 return;

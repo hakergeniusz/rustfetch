@@ -3,7 +3,7 @@
 # a rustfetch-only feature, so there is NO upstream fastfetch byte-parity
 # target for it. The only parity obligation tested here is the UNSET path:
 # with logo.hyfetch absent and no --hyfetch-* flags, rustfetch must stay
-# byte-identical to fastfetch 2.71.0 in pipe, TTY and JSON output, including
+# byte-identical to fastfetch 2.72.0 in pipe, TTY and JSON output, including
 # logo.color.N overrides. The second half checks the new flags/config errors
 # exit with the documented rustfetch codes (477 config/CLI, 476 missing enum
 # value, 478 unknown enum value; shells report those mod 256).

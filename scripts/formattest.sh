@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compares rustfetch against the installed fastfetch (2.71.0) across the
+# Compares rustfetch against the installed fastfetch (2.72.0) across the
 # format-engine scenarios: pipe/TTY/JSON output, the --percent-*/--temp-*--
 # bar-* flags, and the display + module-level JSON config paths.
 #

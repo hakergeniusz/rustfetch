@@ -2,7 +2,7 @@
 # HyFetch per-line gradient smoke test. With a HyFetch preset the arch logo
 # must show the whole flag (one palette slot per line), not the single color
 # fastfetch's `$1`/`$2` placeholders happen to recycle. The unset path must
-# stay byte-identical to fastfetch 2.71.0 — the feature is fully inert when
+# stay byte-identical to fastfetch 2.72.0 — the feature is fully inert when
 # neither --hyfetch-* nor logo.hyfetch is present.
 set -uo pipefail
 

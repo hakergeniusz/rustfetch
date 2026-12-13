@@ -7,7 +7,7 @@ crates.io runtime services, no subprocesses, and no `/proc` or `sysinfo`
 usage (FreeBSD provides neither).
 
 > **This is not a fastfetch parity build.** Only the root crate ships the
-> full fastfetch 2.71.0 parity behavior. This port implements a small set of
+> full fastfetch 2.72.0 parity behavior. This port implements a small set of
 > core modules with reduced JSON output and simplified config/gradient support,
 > in the same spirit as the [macOS](../platform/macos/) and
 > [Windows](../platform/windows/) ports. See
@@ -106,7 +106,7 @@ trailing commas are tolerated. CLI flags override config values.
 
 ## Known limitations
 
-- No fastfetch 2.71.0 parity: no 76-module set, no custom `format` engine,
+- No fastfetch 2.72.0 parity: no 76-module set, no custom `format` engine,
   no watch mode, no image protocols, no completion scripts.
 - Swap reports only the configured total from `vm.swap_total`. FreeBSD does
   not expose a simple used-swap counter via sysctl, so no percentage is shown.

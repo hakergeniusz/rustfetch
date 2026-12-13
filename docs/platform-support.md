@@ -1,7 +1,7 @@
 # Platform support
 
 rustfetch is **fully parity-complete on Linux only**. The main crate at the
-repository root targets byte-for-byte parity with fastfetch 2.71.0 in pipe,
+repository root targets byte-for-byte parity with fastfetch 2.72.0 in pipe,
 TTY and JSON modes.
 
 Windows and macOS are served by **two standalone native crates**, not by the
@@ -22,7 +22,7 @@ native builds, **not** parity builds — see [Known limitations](#known-limitati
 | Capability | Linux (main crate) | Windows (native port) | macOS (native port) |
 |---|---|---|---|
 | Build target | `x86_64-unknown-linux-gnu` (and other Linux targets) | `x86_64-pc-windows-msvc` | universal (`arm64` + `x86_64`) |
-| fastfetch 2.71.0 parity | **Full** with `RUSTFETCH_PARITY_VERSION=1` (pipe, TTY, JSON, any terminal size) | No | No |
+| fastfetch 2.72.0 parity | **Full** with `RUSTFETCH_PARITY_VERSION=1` (pipe, TTY, JSON, any terminal size) | No | No |
 | Modules | all 76 modules | 11 core modules | 11 core modules |
 | Custom `format` engine | Full (`{}`/`{N}`/`{name}`, conditionals, colors, padding, ranges, …) | Not implemented | Not implemented |
 | HyFetch presets & OKHSL | Exact (134 vendored presets) | Basic preset support, not exact | Basic preset support, not exact |
@@ -195,7 +195,7 @@ provide:
   gives basic flag colors, but the exact OKHSL lightness math and
   byte-identical HyFetch 2.1.1 gradient are Linux-only.
 - **No byte-for-byte fastfetch parity.** Output on Windows/macOS is not
-  compared against fastfetch 2.71.0; only the Linux build is.
+  compared against fastfetch 2.72.0; only the Linux build is.
 - **Reduced JSON schema.** `--format json` on the ports emits only the core
   modules, not fastfetch's full module/JSON surface.
 - **Reduced module and flag set:** no GPU/display/wifi/packages/media/etc.

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-yellow?logo=linux)](https://kernel.org/)
 [![Version](https://img.shields.io/badge/version-0.2.10-brightgreen)](https://github.com/hakergeniusz/rustfetch/releases)
-[![fastfetch parity](https://img.shields.io/badge/output-parity%20%F0%9F%92%9E%20fastfetch%202.71.0-purple)](https://github.com/fastfetch-cli/fastfetch)
+[![fastfetch parity](https://img.shields.io/badge/output-parity%20%F0%9F%92%9E%20fastfetch%202.72.0-purple)](https://github.com/fastfetch-cli/fastfetch)
 
 > A **fastfetch-** and **hyfetch-inspired** system information tool, written in Rust.
 > Fastfetch's output fidelity, HyFetch's pride flags, ~4 ms startup, one static binary.
@@ -67,7 +67,7 @@ It is a per-user install with no admin rights required. See
 ## 🪟 Other platforms
 
 **Linux remains the parity target** — the main crate targets full
-byte-for-byte fastfetch 2.71.0 parity. The native Windows and macOS builds are
+byte-for-byte fastfetch 2.72.0 parity. The native Windows and macOS builds are
 standalone, core-module ports, **not** parity builds. See
 [docs/platform-support.md](docs/platform-support.md) for the support matrix,
 build commands and known limitations.
@@ -122,7 +122,7 @@ line — byte-for-byte identical to HyFetch 2.1.1.
 
 ## ✨ Features
 
-- **Byte-for-byte fastfetch 2.71.0 parity** in pipe, TTY and JSON modes,
+- **Byte-for-byte fastfetch 2.72.0 parity** in pipe, TTY and JSON modes,
   verified across the default preset, 76 modules, all built-in distro logos and
   the full CLI surface. Enable it with `RUSTFETCH_PARITY_VERSION=1 rustfetch`:
   this pins the upstream version string, forces fastfetch's
@@ -169,7 +169,7 @@ subprocess-free core itself (e.g. `--structure Separator`) runs in under
 | Tool | Wall time | Memory | vs rustfetch |
 |---|---:|---:|---|
 | **rustfetch 0.2.10** | **14.8 ms ± 1.5** | **11.3 MiB** | — |
-| fastfetch 2.71.0 | 10.7 ms ± 2.9 | 9.4 MiB | 1.4× faster, 0.8× RAM |
+| fastfetch 2.72.0 | 10.7 ms ± 2.9 | 9.4 MiB | 1.4× faster, 0.8× RAM |
 | hyfetch 2.1.1 | 13.8 ms ± 1.2 | 12.1 MiB | 1.1× faster, 1.1× RAM |
 | neofetch 7.1.0 | 310.2 ms ± 7.3 | 32.8 MiB | 21× slower, 2.9× RAM |
 

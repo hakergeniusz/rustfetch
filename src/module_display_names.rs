@@ -1,4 +1,4 @@
-//! Per-module display names: fastfetch 2.71.0's FFModuleInfo displayName
+//! Per-module display names: fastfetch 2.72.0's FFModuleInfo displayName
 //! tables (one per module), keyed by the port's registry name. This is the
 //! text ffPrintLogoAndKey prints for a row without a custom key (plus
 //! " %u" when the module indexes its rows), the display name interpolated

@@ -1,5 +1,5 @@
 //! Per-module key icons: the ffOptionInitModuleArg icon literals from
-//! fastfetch 2.71.0's module options inits (one per module), keyed by the
+//! fastfetch 2.72.0's module options inits (one per module), keyed by the
 //! port's registry name. Printed ahead of the key text when display.keyType
 //! carries the ICON bit and the icon is non-empty. os's #ifdef ladder is
 //! resolved to the __linux__ branch, matching the reference build.

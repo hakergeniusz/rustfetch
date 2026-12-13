@@ -2,7 +2,7 @@
 
 //! End-to-end regression tests for `RUSTFETCH_PARITY_VERSION` parity mode.
 //!
-//! Parity mode must force fastfetch 2.71.0 behavior even when rustfetch's
+//! Parity mode must force fastfetch 2.72.0 behavior even when rustfetch's
 //! normal ergonomic defaults differ. PTY helpers are gated to Unix; the
 //! version/pipe assertions are portable.
 
@@ -31,11 +31,11 @@ fn run_parity(args: &[&str]) -> (String, String, bool) {
 fn parity_mode_pins_the_fastfetch_version_strings() {
     let (stdout, _, ok) = run_parity(&["--version"]);
     assert!(ok);
-    assert_eq!(stdout.trim(), "fastfetch 2.71.0 (x86_64)");
+    assert_eq!(stdout.trim(), "fastfetch 2.72.0 (x86_64)");
 
     let (raw, _, ok) = run_parity(&["--version-raw"]);
     assert!(ok);
-    assert_eq!(raw.trim(), "2.71.0");
+    assert_eq!(raw.trim(), "2.72.0");
 }
 
 #[test]

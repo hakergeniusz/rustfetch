@@ -163,7 +163,7 @@ The config parser understands only a `modules` array and
 
 ## Limitations compared with Linux
 
-The Linux build (the repository root crate) is the full fastfetch 2.71.0 parity
+The Linux build (the repository root crate) is the full fastfetch 2.72.0 parity
 build: all 76 modules, the complete custom `format` engine, exact HyFetch
 colors and the full JSON schema. The Windows binary is a reduced native port:
 
@@ -180,7 +180,7 @@ colors and the full JSON schema. The Windows binary is a reduced native port:
   logos, and none of the other ~109 fastfetch flags.
 - **Limited config support** (modules list and HyFetch preset only).
 - **No byte-for-byte fastfetch parity** on Windows; output is not compared
-  against fastfetch 2.71.0. If you need full parity, use the Linux build
+  against fastfetch 2.72.0. If you need full parity, use the Linux build
   (native, WSL or a VM).
 
 See [`platform-support.md`](platform-support.md) for the broader support

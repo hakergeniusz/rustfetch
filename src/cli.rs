@@ -557,7 +557,7 @@ impl Cli {
                     // RUSTFETCH_PARITY_VERSION to emit the pinned upstream
                     // string for byte-for-byte parity suites.
                     if std::env::var_os("RUSTFETCH_PARITY_VERSION").is_some() {
-                        println!("fastfetch 2.71.0 (x86_64)");
+                        println!("fastfetch 2.72.0 (x86_64)");
                     } else {
                         println!("rustfetch {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH);
                     }
@@ -565,7 +565,7 @@ impl Cli {
                 },
                 "--version-raw" => {
                     if std::env::var_os("RUSTFETCH_PARITY_VERSION").is_some() {
-                        println!("2.71.0");
+                        println!("2.72.0");
                     } else {
                         println!("{}", env!("CARGO_PKG_VERSION"));
                     }
