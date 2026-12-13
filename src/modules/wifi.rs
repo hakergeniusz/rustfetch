@@ -162,27 +162,35 @@ impl NlContext {
     /// a 250 ms receive timeout (enforced via poll), then the nl80211
     /// family id query.
     fn init(&mut self) -> bool {
-        use rustix::net::netlink::SocketAddrNetlink;
-        let Ok(sock) = rustix::net::socket_with(
-            rustix::net::AddressFamily::NETLINK,
-            rustix::net::SocketType::RAW,
-            rustix::net::SocketFlags::CLOEXEC,
-            Some(rustix::net::netlink::GENERIC),
-        ) else {
-            return false;
-        };
-        if rustix::net::bind(&sock, &SocketAddrNetlink::new(0, 0)).is_err() {
-            return false;
+        // Netlink socket types only exist on Linux/Android in rustix.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use rustix::net::netlink::SocketAddrNetlink;
+            let Ok(sock) = rustix::net::socket_with(
+                rustix::net::AddressFamily::NETLINK,
+                rustix::net::SocketType::RAW,
+                rustix::net::SocketFlags::CLOEXEC,
+                Some(rustix::net::netlink::GENERIC),
+            ) else {
+                return false;
+            };
+            if rustix::net::bind(&sock, &SocketAddrNetlink::new(0, 0)).is_err() {
+                return false;
+            }
+            let Ok(any) = rustix::net::getsockname(&sock) else {
+                return false;
+            };
+            let Ok(addr) = SocketAddrNetlink::try_from(any) else {
+                return false;
+            };
+            self.port_id = addr.pid();
+            self.sock = Some(sock);
+            self.get_family_id()
         }
-        let Ok(any) = rustix::net::getsockname(&sock) else {
-            return false;
-        };
-        let Ok(addr) = SocketAddrNetlink::try_from(any) else {
-            return false;
-        };
-        self.port_id = addr.pid();
-        self.sock = Some(sock);
-        self.get_family_id()
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
     }
 
     /// The 250 ms receive timeout upstream sets via SO_RCVTIMEO.
@@ -196,28 +204,44 @@ impl NlContext {
     }
 
     fn send(&self, request: &[u8]) -> bool {
-        use rustix::net::netlink::SocketAddrNetlink;
-        let Some(sock) = &self.sock else {
-            return false;
-        };
-        rustix::net::sendto(
-            sock,
-            request,
-            rustix::net::SendFlags::empty(),
-            &SocketAddrNetlink::new(0, 0),
-        )
-        .is_ok_and(|sent| sent == request.len())
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use rustix::net::netlink::SocketAddrNetlink;
+            let Some(sock) = &self.sock else {
+                return false;
+            };
+            rustix::net::sendto(
+                sock,
+                request,
+                rustix::net::SendFlags::empty(),
+                &SocketAddrNetlink::new(0, 0),
+            )
+            .is_ok_and(|sent| sent == request.len())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = request;
+            false
+        }
     }
 
     fn recv_into(&self, buffer: &mut [u8]) -> Option<usize> {
-        if !self.poll_readable() {
-            return None;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if !self.poll_readable() {
+                return None;
+            }
+            let sock = self.sock.as_ref()?;
+            rustix::net::recvfrom(sock, buffer, rustix::net::RecvFlags::empty())
+                .ok()
+                .map(|(received, _total, _addr)| received)
+                .filter(|n| *n > 0)
         }
-        let sock = self.sock.as_ref()?;
-        rustix::net::recvfrom(sock, buffer, rustix::net::RecvFlags::empty())
-            .ok()
-            .map(|(received, _total, _addr)| received)
-            .filter(|n| *n > 0)
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = buffer;
+            None
+        }
     }
 
     /// ffWifiNlGetFamilyId.

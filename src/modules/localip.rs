@@ -311,17 +311,16 @@ fn fill_ni_flags(flag: u32) -> String {
 /// come from sysfs, replacing the SIOCGIFMTU/ethtool ioctls.
 fn detect(options: &LocalIpOptions) -> Result<Vec<LocalIpResult>, &'static str> {
     let show = options.show_type;
-    let route_v4 = if show & show::IPV4 != 0 { default_route_iface_v4().unwrap_or_default() } else { String::new() };
-    let route_v6 = if show & show::IPV6 != 0 { default_route_iface_v6().unwrap_or_default() } else { String::new() };
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        return Err("getifaddrs(&ifAddrStruct) failed");
+        let route_v4 = if show & show::IPV4 != 0 { default_route_iface_v4().unwrap_or_default() } else { String::new() };
+        let route_v6 = if show & show::IPV6 != 0 { default_route_iface_v6().unwrap_or_default() } else { String::new() };
+        let (_adapters, results) = detect_linux_netlink(options, show, &route_v4, &route_v6)?;
+        return Ok(results);
     }
     #[allow(unreachable_code)]
-    let (adapters, results) = detect_linux_netlink(options, show, &route_v4, &route_v6)?;
-    let _ = adapters;
-    Ok(results)
+    Err("getifaddrs(&ifAddrStruct) failed")
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
