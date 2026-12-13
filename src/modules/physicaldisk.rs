@@ -3,6 +3,9 @@
 //! default) are skipped; devices without a `device/` sysfs dir are Virtual.
 //! The name is "vendor model" with the NVMe multi-namespace suffix, the
 //! interconnect comes from the device symlink or the transport file.
+//! Opt-in health data (config health=true) comes from udisks2 over the
+//! system bus, like upstream 2.72: NVMe percent-used/available-spare and
+//! critical warnings, ATA SMART failing state.
 
 use std::path::Path;
 
@@ -25,22 +28,45 @@ const UNUSED: u8 = 1 << 7;
 /// FF_PHYSICALDISK_TEMP_UNSET; set only when the config asks for temp.
 const TEMP_UNSET: f64 = f64::MIN;
 
-/// Module options: temp off by default, tempConfig {50, 70}.
-#[derive(Default)]
+/// Health sentinels (upstream FF_PHYSICALDISK_PERCENT_UNSET / WARNING_UNSET).
+const PERCENT_UNSET: u8 = u8::MAX;
+const WARNING_UNSET: u8 = u8::MAX;
+const WARNING_FAILING: u8 = 1 << 6;
+const WARNING_NAMES: [&str; 7] = [
+    "spare below threshold",
+    "temperature",
+    "reliability degraded",
+    "read-only",
+    "backup failed",
+    "pmr read-only",
+    "failing",
+];
+
+/// Module options: temp off by default, tempConfig {50, 70}; health off
+/// by default, percent {50, 20} (ffInitPhysicalDiskOptions).
 pub(crate) struct PhysicalDiskOptions {
     temp: bool,
     temp_range: super::TempRange,
+    health: bool,
+    percent: crate::format::PercentModuleConfig,
 }
 
 impl PhysicalDiskOptions {
     fn from_instance(instance: &Instance) -> Self {
-        let mut options = Self { temp: false, temp_range: super::TempRange { green: 50, yellow: 70 } };
+        let mut options = Self {
+            temp: false,
+            temp_range: super::TempRange { green: 50, yellow: 70 },
+            health: false,
+            percent: crate::format::PercentModuleConfig { green: 50, yellow: 20, type_flags: 0 },
+        };
         let Some(entry) = instance.entry else {
             return options;
         };
         if let Some(value) = entry.get("temp") {
             options.temp = super::parse_temp(value, &mut options.temp_range);
         }
+        options.health = entry.get("health").and_then(crate::jsonc::Value::as_bool).unwrap_or(false);
+        options.percent = super::percent_config(Some(entry), options.percent);
         options
     }
 }
@@ -56,6 +82,10 @@ struct Disk {
     size: u64,
     /// The UNSET sentinel unless the config asked for the temperature.
     temperature: f64,
+    /// PERCENT_UNSET unless health detection filled them in.
+    percent_used: u8,
+    available_spare: u8,
+    critical_warning: u8,
 }
 
 /// The first byte of a sysfs attribute; upstream reads exactly one char.
@@ -141,6 +171,9 @@ fn parse_physical_disk(block_dir: &Path, dev_name: &str, options: &PhysicalDiskO
         type_bits,
         size,
         temperature: TEMP_UNSET,
+        percent_used: PERCENT_UNSET,
+        available_spare: PERCENT_UNSET,
+        critical_warning: WARNING_UNSET,
         ..Disk::default()
     };
 
@@ -217,6 +250,141 @@ fn first_byte_read_u64(dir: &Path, file: &str) -> Option<u64> {
     content.split_whitespace().next()?.parse().ok()
 }
 
+/// NVMe critical-warning string to bit, like parseCriticalWarning.
+fn parse_critical_warning(value: &crate::dbus::Value) -> u8 {
+    let Some(items) = value.as_str_array() else {
+        return WARNING_UNSET;
+    };
+    let mut result = 0u8;
+    for item in &items {
+        result |= match item.as_str() {
+            "spare" => 1 << 0,
+            "temperature" => 1 << 1,
+            "degraded" => 1 << 2,
+            "readonly" => 1 << 3,
+            "volatile_mem" => 1 << 4,
+            "pmr_readonly" => 1 << 5,
+            _ => 0,
+        };
+    }
+    result
+}
+
+/// detectNvmeHealth via udisks2 (system bus): SmartUpdated gate, critical
+/// warning strings, then percent-used/available-spare attributes.
+fn detect_nvme_health(disk: &mut Disk, drive_path: &str) {
+    const IFACE: &str = "org.freedesktop.UDisks2.NVMe.Controller";
+    let updated = crate::dbus::get_property_value_on_bus(
+        crate::dbus::DBUS_BUS_SYSTEM,
+        "org.freedesktop.UDisks2",
+        drive_path,
+        IFACE,
+        "SmartUpdated",
+    )
+    .and_then(|v| v.as_uint())
+    .unwrap_or(0);
+    if updated == 0 {
+        return;
+    }
+    if let Some(warning) = crate::dbus::get_property_value_on_bus(
+        crate::dbus::DBUS_BUS_SYSTEM,
+        "org.freedesktop.UDisks2",
+        drive_path,
+        IFACE,
+        "SmartCriticalWarning",
+    ) {
+        disk.critical_warning = parse_critical_warning(&warning);
+    }
+    if let Some(attrs) = crate::dbus::call_method_values_on_bus(
+        crate::dbus::DBUS_BUS_SYSTEM,
+        "org.freedesktop.UDisks2",
+        drive_path,
+        IFACE,
+        "SmartGetAttributes",
+        &["@a{sv} {}"],
+    ) && let Some(dict) = attrs.first().and_then(|v| v.as_dict())
+    {
+        for (key, value) in dict {
+            match key.as_str() {
+                Some("percent_used") => {
+                    if let Some(u) = value.as_uint() {
+                        disk.percent_used = u.min(254) as u8;
+                    }
+                },
+                Some("avail_spare") => {
+                    if let Some(u) = value.as_uint() {
+                        disk.available_spare = u.min(100) as u8;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// detectAtaHealth via udisks2: SmartUpdated gate plus SmartFailing.
+fn detect_ata_health(disk: &mut Disk, drive_path: &str) {
+    let Some(props) = crate::dbus::get_all_properties_on_bus(
+        crate::dbus::DBUS_BUS_SYSTEM,
+        "org.freedesktop.UDisks2",
+        drive_path,
+        "org.freedesktop.UDisks2.Drive.Ata",
+    ) else {
+        return;
+    };
+    let find = |key: &str| {
+        props
+            .iter()
+            .find(|(k, _)| k == &format!("'{key}'"))
+            .map(|(_, v)| v.clone())
+    };
+    let updated: u64 = find("SmartUpdated").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if updated == 0 {
+        return;
+    }
+    if disk.critical_warning == WARNING_UNSET {
+        disk.critical_warning = 0;
+    }
+    if find("SmartFailing").as_deref() == Some("true") {
+        disk.critical_warning |= WARNING_FAILING;
+    }
+}
+
+/// detectHealth (upstream 2.72): per non-virtual device, resolve the
+/// udisks2 drive object from its block device, then query NVMe or ATA
+/// SMART health. Any failure leaves the unset sentinels in place.
+fn detect_health(disks: &mut [Disk]) {
+    if !crate::dbus::name_has_owner(crate::dbus::DBUS_BUS_SYSTEM, "org.freedesktop.UDisks2") {
+        return;
+    }
+    for disk in disks.iter_mut() {
+        if disk.type_bits & VIRTUAL != 0 {
+            continue;
+        }
+        let Some(dev) = disk.dev_path.strip_prefix("/dev/") else {
+            continue;
+        };
+        let block_path = format!("/org/freedesktop/UDisks2/block_devices/{dev}");
+        let Some(drive_path) = crate::dbus::get_property_string_on_bus(
+            crate::dbus::DBUS_BUS_SYSTEM,
+            "org.freedesktop.UDisks2",
+            &block_path,
+            "org.freedesktop.UDisks2.Block",
+            "Drive",
+        ) else {
+            continue;
+        };
+        if drive_path.len() <= 1 {
+            continue;
+        }
+        if disk.dev_path.starts_with("/dev/nvme") {
+            detect_nvme_health(disk, &drive_path);
+        } else {
+            detect_ata_health(disk, &drive_path);
+        }
+    }
+}
+
 /// ffDetectPhysicalDisk over /sys/block.
 fn detect(options: &PhysicalDiskOptions) -> Result<Vec<Disk>, &'static str> {
     let Ok(entries) = std::fs::read_dir("/sys/block/") else {
@@ -232,6 +400,9 @@ fn detect(options: &PhysicalDiskOptions) -> Result<Vec<Disk>, &'static str> {
         if let Some(disk) = parse_physical_disk(&entry.path(), &dev_name, options) {
             result.push(disk);
         }
+    }
+    if options.health {
+        detect_health(&mut result);
     }
     Ok(result)
 }
@@ -267,6 +438,70 @@ pub fn run(instance: &Instance) -> Vec<Row> {
             };
             let read_only_type = if dev.type_bits & READONLY != 0 { "Read-only" } else { "" };
 
+            // Custom format (upstream FF_PRINT_FORMAT_CHECKED arg list,
+            // including the 2.72 health args).
+            if let Some(format) = crate::modules::entry_format(instance.entry) {
+                let mut size_str = String::new();
+                crate::format::size_append_num(&mut size_str, dev.size, &instance.display_format);
+                let mut temp_str = String::new();
+                crate::format::temps_append_num(
+                    &mut temp_str,
+                    dev.temperature,
+                    crate::format::ColorRangeConfig {
+                        green: options.temp_range.green,
+                        yellow: options.temp_range.yellow,
+                    },
+                    &ctx,
+                    &instance.display_format,
+                );
+                let health_value = if dev.percent_used >= 100 { 0.0 } else { 100.0 - f64::from(dev.percent_used) };
+                let mut health_str = String::new();
+                if dev.percent_used != PERCENT_UNSET {
+                    crate::format::percent_append_num(&mut health_str, health_value, options.percent, false, &ctx, &instance.display_format);
+                }
+                let percent_used_str = if dev.percent_used != PERCENT_UNSET {
+                    format!("{}%", dev.percent_used)
+                } else {
+                    String::new()
+                };
+                let spare_str = if dev.available_spare != PERCENT_UNSET {
+                    format!("{}%", dev.available_spare)
+                } else {
+                    String::new()
+                };
+                let warnings: Vec<String> = if dev.critical_warning != WARNING_UNSET {
+                    (0..7)
+                        .filter(|i| dev.critical_warning & (1u8 << i) != 0)
+                        .map(|i| WARNING_NAMES[i].to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let args = [
+                    crate::format_args::FormatArg { name: "size", value: crate::format_args::ArgValue::Str(&size_str) },
+                    crate::format_args::FormatArg { name: "name", value: crate::format_args::ArgValue::Str(&dev.name) },
+                    crate::format_args::FormatArg { name: "interconnect", value: crate::format_args::ArgValue::Str(&dev.interconnect) },
+                    crate::format_args::FormatArg { name: "dev-path", value: crate::format_args::ArgValue::Str(&dev.dev_path) },
+                    crate::format_args::FormatArg { name: "serial", value: crate::format_args::ArgValue::Str(&dev.serial) },
+                    crate::format_args::FormatArg { name: "physical-type", value: crate::format_args::ArgValue::Str(physical_type) },
+                    crate::format_args::FormatArg { name: "removable-type", value: crate::format_args::ArgValue::Str(removable_type) },
+                    crate::format_args::FormatArg { name: "readonly-type", value: crate::format_args::ArgValue::Str(read_only_type) },
+                    crate::format_args::FormatArg { name: "revision", value: crate::format_args::ArgValue::Str(&dev.revision) },
+                    crate::format_args::FormatArg { name: "temperature", value: crate::format_args::ArgValue::Str(&temp_str) },
+                    crate::format_args::FormatArg { name: "health", value: crate::format_args::ArgValue::Str(&health_str) },
+                    crate::format_args::FormatArg { name: "percent-used", value: crate::format_args::ArgValue::Str(&percent_used_str) },
+                    crate::format_args::FormatArg { name: "available-spare", value: crate::format_args::ArgValue::Str(&spare_str) },
+                    crate::format_args::FormatArg { name: "critical-warning", value: crate::format_args::ArgValue::List(&warnings) },
+                ];
+                let rendered = crate::format_args::parse_format_string(format, &args, args.len() as u32, &crate::format_args::EngineEnv::new(instance));
+                return Row::new(&format!("{} ({key_name})", instance.display_name("physicaldisk")), rendered)
+                    .with_key_args(vec![
+                        crate::modules::RowKeyArg::uint("index", crate::modules::numbered_index(i, result.len())),
+                        crate::modules::RowKeyArg::text("name", dev.name.clone()),
+                        crate::modules::RowKeyArg::text("dev-path", dev.dev_path.clone()),
+                    ]);
+            }
+
             let mut value = String::new();
             crate::format::size_append_num(&mut value, dev.size, &instance.display_format);
             if !physical_type.is_empty() || !removable_type.is_empty() || !read_only_type.is_empty()
@@ -300,6 +535,37 @@ pub fn run(instance: &Instance) -> Vec<Row> {
                     &ctx,
                     &instance.display_format,
                 );
+            }
+            let percent_type_flags = if options.percent.type_flags == 0 {
+                instance.display_format.percent_type
+            } else {
+                options.percent.type_flags
+            };
+            if dev.percent_used != PERCENT_UNSET
+                && percent_type_flags & (crate::format::percent_type::NUM_BIT | crate::format::percent_type::BAR_BIT) != 0
+            {
+                value.push_str(" - Health ");
+                let health = if dev.percent_used >= 100 { 0.0 } else { 100.0 - f64::from(dev.percent_used) };
+                let has_bar = percent_type_flags & crate::format::percent_type::BAR_BIT != 0;
+                if has_bar {
+                    crate::format::percent_append_bar(&mut value, health, options.percent, &ctx, &instance.display_format);
+                }
+                if percent_type_flags & crate::format::percent_type::NUM_BIT != 0 {
+                    if has_bar {
+                        value.push(' ');
+                    }
+                    crate::format::percent_append_num(&mut value, health, options.percent, has_bar, &ctx, &instance.display_format);
+                }
+            }
+            if dev.critical_warning != WARNING_UNSET {
+                let mut separator = " - Warning: ";
+                for (i, name) in WARNING_NAMES.iter().enumerate() {
+                    if dev.critical_warning & (1u8 << i) != 0 {
+                        value.push_str(separator);
+                        value.push_str(name);
+                        separator = ", ";
+                    }
+                }
             }
             Row::new(&format!("{} ({key_name})", instance.display_name("physicaldisk")), value)
                 .with_key_args(vec![
@@ -362,6 +628,28 @@ pub fn json(instance: &Instance) -> JsonOutcome {
             obj.push("temperature", dev.temperature);
         } else {
             obj.push("temperature", Json::Null);
+        }
+
+        if dev.percent_used != PERCENT_UNSET {
+            obj.push("percentUsed", u64::from(dev.percent_used));
+        } else {
+            obj.push("percentUsed", Json::Null);
+        }
+        if dev.available_spare != PERCENT_UNSET {
+            obj.push("availableSpare", u64::from(dev.available_spare));
+        } else {
+            obj.push("availableSpare", Json::Null);
+        }
+        if dev.critical_warning != WARNING_UNSET {
+            let mut warnings = Json::Array(Vec::new());
+            for (i, name) in WARNING_NAMES.iter().enumerate() {
+                if dev.critical_warning & (1u8 << i) != 0 {
+                    warnings.push_value(*name);
+                }
+            }
+            obj.push("criticalWarning", warnings);
+        } else {
+            obj.push("criticalWarning", Json::Null);
         }
         arr.push_value(obj);
     }

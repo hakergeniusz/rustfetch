@@ -14,7 +14,7 @@ const GDBUS_TIMEOUT_SECS: &str = "3";
 
 /// One parsed GVariant value.
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Str(String),
     Bool(bool),
     Byte(u8),
@@ -25,6 +25,59 @@ enum Value {
     Dict(Vec<(Value, Value)>),
     Tuple(Vec<Value>),
     Variant(Box<Value>),
+}
+
+
+impl Value {
+    fn unwrapped(&self) -> &Value {
+        match self {
+            Value::Variant(inner) => inner.unwrapped(),
+            other => other,
+        }
+    }
+
+    pub(crate) fn as_uint(&self) -> Option<u64> {
+        match self.unwrapped() {
+            Value::UInt(u) => Some(*u),
+            Value::Int(i) => u64::try_from(*i).ok(),
+            Value::Byte(b) => Some(u64::from(*b)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self.unwrapped() {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self.unwrapped() {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str_array(&self) -> Option<Vec<String>> {
+        match self.unwrapped() {
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_dict(&self) -> Option<&Vec<(Value, Value)>> {
+        match self.unwrapped() {
+            Value::Dict(entries) => Some(entries),
+            _ => None,
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -117,6 +170,10 @@ impl<'a> Parser<'a> {
             ("double", 8),
             ("boolean", 9),
             ("byte", 10),
+            ("string", 11),
+            ("objectpath", 12),
+            ("objpath", 12),
+            ("signature", 11),
         ] {
             if self.text[self.pos..].starts_with(word)
                 && self.text[self.pos + word.len()..].starts_with(|c: char| c.is_whitespace())
@@ -160,6 +217,10 @@ impl<'a> Parser<'a> {
 
     fn parse_atom_as(&mut self, kind: u8) -> Option<Value> {
         match kind {
+            11 | 12 => match self.parse_value()? {
+                Value::Str(text) => Some(Value::Str(text)),
+                other => Some(other),
+            },
             9 => match self.parse_value() {
                 Some(Value::Bool(b)) => Some(Value::Bool(b)),
                 _ => None,
@@ -509,6 +570,57 @@ pub fn call_method_printed_on_bus(
     }
     let parts: Vec<String> = args.iter().map(render).collect();
     Some(format!("({})", parts.join(", ")))
+}
+
+
+/// One Properties.Get reply value (still variant-wrapped), for callers
+/// that need typed values rather than rendered text.
+pub(crate) fn get_property_value_on_bus(
+    bus: std::ffi::c_int,
+    dest: &str,
+    path: &str,
+    interface: &str,
+    property: &str,
+) -> Option<Value> {
+    let text = gdbus_call(
+        bus,
+        dest,
+        path,
+        "org.freedesktop.DBus.Properties.Get",
+        &[gvariant_arg(interface), gvariant_arg(property)],
+    )?;
+    let mut parser = Parser::new(&text);
+    parser.parse_reply_tuple()?.into_iter().next()
+}
+
+/// A method call returning typed reply values (still variant-wrapped
+/// where the signature wraps them).
+pub(crate) fn call_method_values_on_bus(
+    bus: std::ffi::c_int,
+    dest: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    args: &[&str],
+) -> Option<Vec<Value>> {
+    let full_method = format!("{interface}.{method}");
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let text = gdbus_call(bus, dest, path, &full_method, &owned)?;
+    Parser::new(&text).parse_reply_tuple()
+}
+
+/// Whether the bus currently has an owner for `name`.
+pub(crate) fn name_has_owner(bus: std::ffi::c_int, name: &str) -> bool {
+    call_method_values_on_bus(
+        bus,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        &[gvariant_arg(name).as_str()],
+    )
+    .and_then(|values| values.first().and_then(|v| v.as_bool()))
+    .unwrap_or(false)
 }
 
 #[cfg(test)]

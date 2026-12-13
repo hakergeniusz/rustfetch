@@ -1,4 +1,4 @@
-//! Per-module format-argument tables, generated from fastfetch 2.71.0's
+//! Per-module format-argument tables, generated from fastfetch 2.72.0's
 //! module sources: the FFModuleFormatArg { desc, name } pairs in
 //! ffModuleInfos' A-Z bucket order. The data behind `-h <module>-format`
 //! and `-h format-json`; regenerate by re-running the extraction from
@@ -643,6 +643,10 @@ pub(crate) const MODULE_FORMATS: &[(&str, &[(&str, &str)])] = &[
             ("readonly-type", "Device kind (Read-only or Read-write)"),
             ("revision", "Product revision"),
             ("temperature", "Device temperature (formatted)"),
+            ("health", "Device health, 100 - percentage used (formatted)"),
+            ("percent-used", "Percentage of rated endurance used"),
+            ("available-spare", "Remaining spare capacity"),
+            ("critical-warning", "Critical warnings (NVMe warnings or ATA SMART failing status)"),
         ],
     ),
     (
