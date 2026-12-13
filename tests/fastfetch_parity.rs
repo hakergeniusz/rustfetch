@@ -270,28 +270,32 @@ mod pty {
     fn capture_pty(bin: &Path, parity: bool, scenario: &[(&str, &str)], cols: u16) -> Vec<u8> {
         let (master, slave) = open_pty_pair(cols);
 
-        let mut command = Command::new(bin);
-        command
-            .args(["--structure", "Separator", "--logo", "arch"])
-            .env("NO_CONFIG", "1")
-            .env("TERM", "xterm-256color")
-            .env_remove("NO_COLOR")
-            .env_remove("RUSTFETCH_PARITY_VERSION")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        if parity {
-            command.env("RUSTFETCH_PARITY_VERSION", "1");
-        }
-        for (key, value) in scenario {
-            if *key == "TERM" || *key == "NO_COLOR" {
-                command.env(key, value);
+        // The command (and its slave Stdio) drops at the end of this block,
+        // closing the parent's slave fd so the master sees EOF once the
+        // child exits; keeping it alive would hang the drain loop below.
+        let mut child = {
+            let mut command = Command::new(bin);
+            command
+                .args(["--structure", "Separator", "--logo", "arch"])
+                .env("NO_CONFIG", "1")
+                .env("TERM", "xterm-256color")
+                .env_remove("NO_COLOR")
+                .env_remove("RUSTFETCH_PARITY_VERSION")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            if parity {
+                command.env("RUSTFETCH_PARITY_VERSION", "1");
             }
-        }
-
-        let mut child = command
-            .stdout(Stdio::from(slave))
-            .spawn()
-            .unwrap_or_else(|err| panic!("spawn under PTY failed: {err}"));
+            for (key, value) in scenario {
+                if *key == "TERM" || *key == "NO_COLOR" {
+                    command.env(key, value);
+                }
+            }
+            command
+                .stdout(Stdio::from(slave))
+                .spawn()
+                .unwrap_or_else(|err| panic!("spawn under PTY failed: {err}"))
+        };
 
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -304,7 +308,8 @@ mod pty {
                 .unwrap_or_else(|err| panic!("try_wait on PTY child failed: {err}"))
                 .is_some()
             {
-                loop {
+                let drain_deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < drain_deadline {
                     if !poll_read(&master, &mut out) {
                         break;
                     }
