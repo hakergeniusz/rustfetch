@@ -207,17 +207,21 @@ If you need full parity, use the Linux build (native or in a VM/WSL).
 
 ### Linux build implementation notes
 
-The Linux (root) crate contains **no unsafe code** (`#![forbid(unsafe_code)]`
-in `src/main.rs`, and the same in the PTY test harnesses). System access goes
-through safe wrappers (std, rustix, signal-hook) or, where no safe API exists,
-subprocess tools that ship with the respective stacks: `gsettings`/`dconf`
-(desktop settings), `gdbus` (D-Bus properties/media/bluetooth), `vulkaninfo`,
-`eglinfo`/`glxinfo`, `clinfo`, `vainfo`, `nvidia-smi` and `zpool`. When a tool
-is absent the corresponding module reports upstream's library-load error
-string. Costs and known degradations:
+The Linux (root) crate is unsafe-free except one quarantined module
+(`#![deny(unsafe_code)]` in `src/main.rs`, with `#[allow(unsafe_code)]` on
+the settings module only, and forbid in the PTY test harnesses). GNOME
+desktop settings are read in-process via dlopened libgio (that one module),
+with `gsettings`/`dconf` subprocess fallbacks. Everything else goes through
+safe wrappers (std, rustix, signal-hook) or, where no safe API exists,
+subprocess tools that ship with the respective stacks: `gdbus` (D-Bus
+properties/media/bluetooth), `vulkaninfo`, `eglinfo`/`glxinfo`, `clinfo`,
+`vainfo`, `nvidia-smi` and `zpool`. When a tool is absent the corresponding
+module reports upstream's library-load error string. Costs and known
+degradations:
 
-- GNOME default runs spawn ~3 short-lived tools (~10 ms total); the
-  subprocess-free core modules run in about 1 ms.
+- GNOME default runs spawn two short-lived gdbus calls (~5 ms total); the
+  subprocess-free core modules run in about 1 ms, and settings reads are
+  in-process again. Linking libgio raises peak RSS by a few MiB.
 - Brightness covers kernel backlights only (no DDC/CI external monitors),
   Camera reports names without resolution/colorspace (no V4L2 ioctl),
   Wi-Fi keeps nl80211 fields (no wireless-extensions fallback), Sound

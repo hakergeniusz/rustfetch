@@ -3,7 +3,11 @@
 // The crate is maintained unsafe-free: every FFI boundary goes through
 // safe wrappers (std, rustix, signal-hook) or subprocess tools, so new
 // raw FFI calls are a compile error here rather than a review habit.
-#![forbid(unsafe_code)]
+// The single quarantined exception is the settings module's in-process
+// libgio read (GNOME settings via dlopen), allowed explicitly there;
+// denying (rather than forbidding) at crate level lets that one module
+// opt back in without weakening the default for everything else.
+#![deny(unsafe_code)]
 
 mod cli;
 mod config;
@@ -36,6 +40,7 @@ mod netlink;
 mod parity;
 mod platform;
 mod render;
+#[allow(unsafe_code)]
 mod settings;
 mod smbios;
 mod image;
