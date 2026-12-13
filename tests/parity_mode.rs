@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! End-to-end regression tests for `RUSTFETCH_PARITY_VERSION` parity mode.
 //!
 //! Parity mode must force fastfetch 2.71.0 behavior even when rustfetch's
@@ -52,13 +54,10 @@ fn parity_mode_pipe_output_is_ansi_free_and_valid() {
 #[cfg(unix)]
 mod pty {
     use super::*;
-    use libc::{TIOCSWINSZ, grantpt, poll, pollfd, posix_openpt, unlockpt, winsize};
-    use std::ffi::CStr;
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::process::{Child, Command, Stdio};
 
     struct PtyChild {
-        master: OwnedFd,
+        master: std::fs::File,
         child: Option<Child>,
     }
 
@@ -71,17 +70,54 @@ mod pty {
         }
     }
 
-    fn spawn_pty(parity: bool, extra: &[&str]) -> PtyChild {
-        let master = unsafe { posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-        assert!(master >= 0, "posix_openpt failed");
-        assert_eq!(unsafe { grantpt(master) }, 0);
-        assert_eq!(unsafe { unlockpt(master) }, 0);
-        // SAFETY: master is an open PTY master; ptsname returns a static buffer.
-        let slave_name = unsafe { CStr::from_ptr(libc::ptsname(master)) }.to_owned();
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
+    /// Open a PTY pair sized to (24, cols): (master, slave) files.
+    fn open_pty_pair(cols: u16) -> (std::fs::File, std::fs::File) {
+        let master_fd = rustix::pty::openpt(
+            rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY,
+        )
+        .unwrap_or_else(|err| panic!("openpt failed: {err}"));
+        rustix::pty::grantpt(&master_fd).unwrap_or_else(|err| panic!("grantpt failed: {err}"));
+        rustix::pty::unlockpt(&master_fd).unwrap_or_else(|err| panic!("unlockpt failed: {err}"));
+        let slave_name = rustix::pty::ptsname(&master_fd, Vec::new())
+            .unwrap_or_else(|err| panic!("ptsname failed: {err}"));
+        let master = std::fs::File::from(master_fd);
+        rustix::termios::tcsetwinsize(
+            &master,
+            rustix::termios::Winsize { ws_row: 24, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 },
+        )
+        .unwrap_or_else(|err| panic!("tcsetwinsize failed: {err}"));
+        let slave_path = slave_name
+            .to_str()
+            .unwrap_or_else(|_| panic!("ptsname is not UTF-8"))
+            .to_owned();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .unwrap_or_else(|err| panic!("open slave failed: {err}"));
+        (master, slave)
+    }
 
-        let ws = winsize { ws_row: 24, ws_col: 45, ws_xpixel: 0, ws_ypixel: 0 };
-        assert_eq!(unsafe { libc::ioctl(master.as_raw_fd(), TIOCSWINSZ, &ws) }, 0);
+    /// One poll+read step: append available bytes; false means EOF.
+    fn poll_read(master: &std::fs::File, out: &mut Vec<u8>) -> bool {
+        use std::io::Read as _;
+        let mut fds = [rustix::event::PollFd::new(master, rustix::event::PollFlags::IN)];
+        let timeout = rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+        if !rustix::event::poll(&mut fds, Some(&timeout)).is_ok_and(|n| n > 0) {
+            return true; // not ready; caller checks its deadline/child
+        }
+        let mut buf = [0u8; 4096];
+        let mut reader = master;
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => false,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                true
+            },
+        }
+    }
+    fn spawn_pty(parity: bool, extra: &[&str]) -> PtyChild {
+        let (master, slave) = open_pty_pair(45);
 
         let mut cmd = Command::new(BIN);
         cmd.arg("--structure").arg("OS:Kernel:Display").args(extra)
@@ -94,13 +130,9 @@ mod pty {
             cmd.env_remove("RUSTFETCH_PARITY_VERSION");
         }
 
-        let slave = unsafe { std::fs::File::from_raw_fd(libc::open(slave_name.as_ptr(), libc::O_RDWR)) };
-        let slave_fd = slave.into_raw_fd();
         // Only stdout must be a TTY: rustfetch's pipe detection is based on
         // isatty(STDOUT_FILENO), so no controlling terminal is needed.
-        let child = cmd
-            .stdout(unsafe { std::process::Stdio::from(OwnedFd::from_raw_fd(slave_fd)) })
-            .spawn();
+        let child = cmd.stdout(Stdio::from(slave)).spawn();
         let child = match child {
             Ok(c) => c,
             Err(err) => panic!("spawn failed: {err}"),
@@ -112,15 +144,8 @@ mod pty {
         let mut out = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            let mut pfd = pollfd { fd: session.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let ready = unsafe { poll(&mut pfd, 1, 100) };
-            if ready <= 0 {
-                continue;
-            }
-            let mut buf = [0u8; 4096];
-            match unsafe { libc::read(session.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } {
-                n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
-                _ => break,
+            if !poll_read(&session.master, &mut out) {
+                break;
             }
         }
         let _ = session.child.take().map(|mut c| c.wait());

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #![cfg(unix)]
 
 //! End-to-end regression tests for the `--disable-linewrap` fix.
@@ -8,8 +10,7 @@
 //! user's config and keep the output short; none of them set the linewrap
 //! option, so the default resolution path is still what gets tested.
 
-use std::ffi::{CStr, CString, c_char, c_int};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DISABLE_WRAP: &[u8] = b"\x1b[?7l";
@@ -18,116 +19,61 @@ const RESTORE_WRAP: &[u8] = b"\x1b[?7h";
 /// Two known module rows give us a first and a last line to bracket.
 const BASE_ARGS: &[&str] = &["--config", "none", "--logo", "none", "--structure", "OS:Kernel"];
 
-fn cstring(value: &str) -> Result<CString, String> {
-    CString::new(value).map_err(|error| format!("CString::new({value:?}): {error}"))
-}
-
 fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-/// An owned PTY master plus its child. Dropping it closes the master (which
-/// hangs up the slave) and always reaps the child, even on a test panic.
+/// An owned PTY master plus its child. The child gets the slave as
+/// stdin/stdout/stderr through std::process (no fork/exec or controlling
+/// tty setup needed: rustfetch only checks isatty on stdout). Dropping
+/// closes the master and always reaps the child, even on a test panic.
 struct PtyChild {
-    master: c_int,
-    child: libc::pid_t,
+    master: std::fs::File,
+    child: Option<std::process::Child>,
 }
 
 impl PtyChild {
     fn spawn(args: &[&str], rows: u16, cols: u16) -> Result<Self, String> {
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-        if master < 0 {
-            return Err(format!("posix_openpt: {}", std::io::Error::last_os_error()));
-        }
-        match Self::spawn_on(master, args, rows, cols) {
-            Ok(child) => Ok(child),
-            Err(error) => {
-                unsafe { libc::close(master) };
-                Err(error)
-            },
-        }
-    }
+        let master_fd = rustix::pty::openpt(
+            rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY,
+        )
+        .map_err(|error| format!("openpt: {error}"))?;
+        rustix::pty::grantpt(&master_fd).map_err(|error| format!("grantpt: {error}"))?;
+        rustix::pty::unlockpt(&master_fd).map_err(|error| format!("unlockpt: {error}"))?;
+        let slave_name = rustix::pty::ptsname(&master_fd, Vec::new())
+            .map_err(|error| format!("ptsname: {error}"))?;
+        let master = std::fs::File::from(master_fd);
+        rustix::termios::tcsetwinsize(
+            &master,
+            rustix::termios::Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 },
+        )
+        .map_err(|error| format!("tcsetwinsize: {error}"))?;
+        let slave_path = slave_name.to_str().map_err(|_| "ptsname is not UTF-8".to_string())?.to_owned();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .map_err(|error| format!("open slave: {error}"))?;
+        let slave_in = slave.try_clone().map_err(|error| format!("clone slave: {error}"))?;
+        let slave_err = slave.try_clone().map_err(|error| format!("clone slave: {error}"))?;
 
-    fn spawn_on(master: c_int, args: &[&str], rows: u16, cols: u16) -> Result<Self, String> {
-        unsafe {
-            if libc::grantpt(master) != 0 {
-                return Err(format!("grantpt: {}", std::io::Error::last_os_error()));
-            }
-            if libc::unlockpt(master) != 0 {
-                return Err(format!("unlockpt: {}", std::io::Error::last_os_error()));
-            }
-            let name_ptr = libc::ptsname(master);
-            if name_ptr.is_null() {
-                return Err("ptsname returned null".to_string());
-            }
-            let name = CStr::from_ptr(name_ptr)
-                .to_str()
-                .map_err(|error| format!("ptsname is not UTF-8: {error}"))?;
-            let slave = libc::open(name.as_ptr().cast(), libc::O_RDWR);
-            if slave < 0 {
-                return Err(format!("open(slave): {}", std::io::Error::last_os_error()));
-            }
-
-            let winsize = libc::winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            if libc::ioctl(master, libc::TIOCSWINSZ, &winsize) != 0 {
-                libc::close(slave);
-                return Err(format!("ioctl(TIOCSWINSZ): {}", std::io::Error::last_os_error()));
-            }
-
-            let mut argv = Vec::with_capacity(args.len() + 1);
-            argv.push(cstring(env!("CARGO_BIN_EXE_rustfetch"))?);
-            for arg in args {
-                argv.push(cstring(arg)?);
-            }
-            let mut argv_ptrs: Vec<*const c_char> = argv.iter().map(|text| text.as_ptr()).collect();
-            argv_ptrs.push(std::ptr::null());
-
-            let child = libc::fork();
-            if child < 0 {
-                libc::close(slave);
-                return Err(format!("fork: {}", std::io::Error::last_os_error()));
-            }
-            if child == 0 {
-                libc::close(master);
-                if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0usize) != 0 {
-                    libc::_exit(125);
-                }
-                if libc::dup2(slave, libc::STDIN_FILENO) < 0
-                    || libc::dup2(slave, libc::STDOUT_FILENO) < 0
-                    || libc::dup2(slave, libc::STDERR_FILENO) < 0
-                {
-                    libc::_exit(125);
-                }
-                if slave > libc::STDERR_FILENO {
-                    libc::close(slave);
-                }
-                // A caller's NO_COLOR would force pipe mode even on a tty.
-                libc::unsetenv(c"NO_COLOR".as_ptr());
-                libc::execv(argv_ptrs[0], argv_ptrs.as_ptr());
-                libc::_exit(127);
-            }
-
-            libc::close(slave);
-            Ok(Self { master, child })
-        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustfetch"));
+        command
+            .args(args)
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::from(slave_err));
+        let child = command.spawn().map_err(|error| format!("spawn: {error}"))?;
+        Ok(Self { master, child: Some(child) })
     }
 
     /// Poll with a hard deadline, then drain until the slave closes. Linux
     /// reports a closed slave as EIO on the master, which is EOF here.
+    /// Reads happen only after a successful poll, so no O_NONBLOCK fiddling
+    /// is needed: one blocking read per ready poll returns available bytes.
     fn read_all(&self, timeout: Duration) -> Result<Vec<u8>, String> {
-        let flags = unsafe { libc::fcntl(self.master, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(format!("fcntl(F_GETFL): {}", std::io::Error::last_os_error()));
-        }
-        if unsafe { libc::fcntl(self.master, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(format!("fcntl(F_SETFL): {}", std::io::Error::last_os_error()));
-        }
-
+        use std::io::Read as _;
         let deadline = Instant::now() + timeout;
         let mut bytes = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -136,87 +82,61 @@ impl PtyChild {
             if remaining.is_zero() {
                 return Err(format!("PTY read timed out after {} bytes", bytes.len()));
             }
-            let mut pollfd = libc::pollfd {
-                fd: self.master,
-                events: libc::POLLIN,
-                revents: 0,
+            let mut fds = [rustix::event::PollFd::new(&self.master, rustix::event::PollFlags::IN)];
+            let slice_ms = remaining.as_millis().min(200);
+            let ts = rustix::time::Timespec {
+                tv_sec: (slice_ms / 1000) as i64,
+                tv_nsec: ((slice_ms % 1000) * 1_000_000) as i64,
             };
-            let ready = unsafe { libc::poll(&mut pollfd, 1, remaining.as_millis().min(200) as c_int) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("poll: {error}"));
+            match rustix::event::poll(&mut fds, Some(&ts)) {
+                Ok(0) => continue,
+                Ok(_) => {},
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("poll: {error}")),
             }
-            if ready == 0 {
-                continue;
-            }
-            loop {
-                let count = unsafe { libc::read(self.master, chunk.as_mut_ptr().cast(), chunk.len()) };
-                if count > 0 {
-                    bytes.extend_from_slice(&chunk[..count as usize]);
-                    continue;
-                }
-                if count == 0 {
-                    return Ok(bytes);
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if error.kind() == std::io::ErrorKind::WouldBlock {
-                    break;
-                }
-                if error.raw_os_error() == Some(libc::EIO) {
-                    return Ok(bytes);
-                }
-                return Err(format!("read: {error}"));
+            let mut reader = &self.master;
+            match reader.read(&mut chunk) {
+                Ok(0) => return Ok(bytes),
+                Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(bytes),
+                Err(error) => return Err(format!("read: {error}")),
             }
         }
     }
 
-    fn reap_timeout(&mut self, timeout: Duration) -> Result<Option<c_int>, String> {
+    fn reap_timeout(&mut self, timeout: Duration) -> Result<Option<i32>, String> {
+        use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + timeout;
         loop {
-            let mut status: c_int = 0;
-            let result = unsafe { libc::waitpid(self.child, &mut status, libc::WNOHANG) };
-            if result < 0 {
-                return Err(format!("waitpid: {}", std::io::Error::last_os_error()));
-            }
-            if result == self.child {
-                self.child = -1;
-                return Ok(if libc::WIFEXITED(status) {
-                    Some(libc::WEXITSTATUS(status))
-                } else if libc::WIFSIGNALED(status) {
-                    Some(128 + libc::WTERMSIG(status))
-                } else {
-                    None
-                });
-            }
-            if Instant::now() >= deadline {
+            let Some(child) = self.child.as_mut() else {
                 return Ok(None);
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    let code = status
+                        .code()
+                        .or_else(|| status.signal().map(|sig| 128 + sig));
+                    return Ok(code);
+                },
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                },
+                Err(error) => return Err(format!("try_wait: {error}")),
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
 impl Drop for PtyChild {
     fn drop(&mut self) {
-        unsafe {
-            if self.master >= 0 {
-                libc::close(self.master);
-                self.master = -1;
-            }
-            if self.child > 0 {
-                let mut status: c_int = 0;
-                if libc::waitpid(self.child, &mut status, libc::WNOHANG) == 0 {
-                    libc::kill(self.child, libc::SIGKILL);
-                    let _ = libc::waitpid(self.child, &mut status, 0);
-                }
-                self.child = -1;
-            }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

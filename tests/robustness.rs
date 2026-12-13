@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! "Fuzz-lite" robustness tests for CLI argument handling.
 //!
 //! Deterministic case tables plus a small LCG drive the real binary with
@@ -60,8 +62,8 @@ where
         },
         Ok(Err(err)) => panic!("failed to collect child output: {err}"),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
             }
             let mut stderr = Vec::new();
             if let Ok(Ok(output)) = rx.recv_timeout(Duration::from_secs(1)) {
