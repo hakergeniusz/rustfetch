@@ -361,10 +361,12 @@ fn capture_via_shell(
 fn shell_launchers_match() {
     let reference = reference_or_skip!();
     // POSIX shells share one -c script shape; fish expands $RF_BIN
-    // unquoted (its command-position variable expansion).
-    const POSIX_SCRIPT: &str =
-        "\"$RF_BIN\" --format json --structure Shell:Terminal --logo none";
-    const FISH_SCRIPT: &str = "$RF_BIN --format json --structure Shell:Terminal --logo none";
+    // unquoted (its command-position variable expansion). Pipe mode
+    // on purpose: when the detected shell is the launcher itself its
+    // pid/ppid/exePath differ between the two sequential runs, while
+    // the pipe rows (pretty names and versions) must not.
+    const POSIX_SCRIPT: &str = "\"$RF_BIN\" --pipe --structure Shell:Terminal --logo none";
+    const FISH_SCRIPT: &str = "$RF_BIN --pipe --structure Shell:Terminal --logo none";
     let shells: &[(&str, &str)] = &[
         ("sh", POSIX_SCRIPT),
         ("bash", POSIX_SCRIPT),
