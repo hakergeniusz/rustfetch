@@ -8,7 +8,7 @@ class Rustfetch < Formula
   # rustfetch-macos-universal at the release tag. Replace the placeholder
   # sha256 below with `sha256sum` of that asset after the release is published.
   url "https://github.com/hakergeniusz/rustfetch/releases/download/v#{version}/rustfetch-macos-universal"
-  sha256 "67a5f8995df9d7e567336900cc4fa7310924dfc6a811c8d8ad4ebf125725a20b"
+  sha256 "25fe2f7b9de8fde16b92faaf8d13c11b023eb8600fc39185545a59daa8c4d5db"
 
   # No Rust dependency: the release archive ships a prebuilt binary.
   # Use `depends_on "rust" => :build` only if this is switched to a source build.
