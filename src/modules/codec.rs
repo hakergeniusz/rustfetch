@@ -1,45 +1,16 @@
 //! `codec` module: hardware video acceleration capabilities, ported from
-//! codec_linux.c. libva and libva-drm are dlopened and interrogated over
-//! each /dev/dri/renderD node (VA-API over DRM); the profiles map onto
-//! codec types and the entrypoints decide decoder vs encoder. The VDPAU
-//! fallback needs a live X11 display and is not ported.
-
-use std::ffi::{CString, c_char, c_int, c_void};
+//! codec_linux.c. Upstream dlopens libva/libva-drm and interrogates each
+//! /dev/dri/renderD node; this port runs vainfo per render node instead
+//! and maps its profile/entrypoint listing onto codec types. The RT
+//! format attribute check upstream performs has no vainfo equivalent, so
+//! listed entrypoints are taken at face value. The VDPAU fallback needs
+//! a live X11 display and is not ported.
 
 use crate::{
     instance::Instance,
     json::{Json, JsonOutcome},
     modules::Row,
 };
-
-const VA_STATUS_SUCCESS: c_int = 0;
-const VA_CONFIG_ATTRIB_RT_FORMAT: u32 = 0;
-const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x8000_0000;
-
-const ENTRYPOINT_VLD: c_int = 1;
-const ENTRYPOINT_IDCT: c_int = 3;
-const ENTRYPOINT_MOCOMP: c_int = 4;
-const ENTRYPOINT_ENCSLICE: c_int = 6;
-const ENTRYPOINT_ENCSLICE_LP: c_int = 8;
-const ENTRYPOINT_FEI: c_int = 11;
-
-type Display = *mut c_void;
-
-type VaInitializeFn = unsafe extern "C" fn(Display, *mut c_int, *mut c_int) -> c_int;
-type VaTerminateFn = unsafe extern "C" fn(Display) -> c_int;
-type VaMaxNumFn = unsafe extern "C" fn(Display) -> c_int;
-type VaQueryProfilesFn = unsafe extern "C" fn(Display, *mut c_int, *mut c_int) -> c_int;
-type VaQueryEntrypointsFn = unsafe extern "C" fn(Display, c_int, *mut c_int, *mut c_int) -> c_int;
-type VaGetAttributesFn =
-    unsafe extern "C" fn(Display, c_int, c_int, *mut VaConfigAttrib, c_int) -> c_int;
-type VaGetDisplayDrmFn = unsafe extern "C" fn(c_int) -> Display;
-type VaQueryVendorStringFn = unsafe extern "C" fn(Display) -> *const c_char;
-
-#[repr(C)]
-struct VaConfigAttrib {
-    type_: u32,
-    value: u32,
-}
 
 /// The FFCodecType bitfield, in print order.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,165 +51,42 @@ fn codec_type_name(type_: CodecType) -> &'static str {
     }
 }
 
-/// vaProfileToType: the numeric VAProfile values fastfetch maps.
-fn va_profile_to_type(profile: c_int) -> CodecType {
-    CodecType(match profile {
-        // VAProfileVP9Profile0..3
-        19..=22 => 1 << 13,
-        // The HEVC family (Main, Main10, Main12, 422, 444, SCC variants).
-        17 | 18 | 23..=31 | 34 => 1 << 12,
-        32 | 33 | 39 => 1 << 14,                      // AV1Profile0..2
-        37 | 38 => 1 << 15,                           // VVCMain10 / VVCMultilayerMain10
-        11 => 1 << 2,                                 // H263Baseline
-        12 => 1 << 3,                                 // JPEGBaseline
-        0 | 1 => 1 << 5,                              // MPEG2Simple / MPEG2Main
-        2..=4 => 1 << 6,                              // MPEG4 Simple / AdvancedSimple / Main
-        5 | 6 | 7 | 13 | 15 | 16 | 36 | 40 => 1 << 7, // H264 family
-        8..=10 => 1 << 10,                            // VC1Simple / Main / Advanced
-        14 => 1 << 11,                                // VP8Version0_3
-        _ => 0,
-    })
+/// vaProfileToType by profile name (vainfo prints names, not ids): the
+/// same families the numeric table maps.
+fn profile_name_to_type(profile: &str) -> CodecType {
+    if profile.starts_with("VAProfileVP9") {
+        VP9
+    } else if profile.starts_with("VAProfileHEVC") {
+        HEVC
+    } else if profile.starts_with("VAProfileAV1") {
+        AV1
+    } else if profile.starts_with("VAProfileVVC") {
+        VVC
+    } else if profile.starts_with("VAProfileH263") {
+        H263
+    } else if profile.starts_with("VAProfileJPEG") {
+        MJPEG
+    } else if profile.starts_with("VAProfileH264") {
+        H264
+    } else if profile.starts_with("VAProfileVC1") {
+        VC1
+    } else if profile.starts_with("VAProfileVP8") {
+        VP8
+    } else if profile.starts_with("VAProfileMPEG2") {
+        MPEG2
+    } else if profile.starts_with("VAProfileMPEG4") {
+        DIVX_XVID
+    } else {
+        CodecType(0)
+    }
 }
 
-/// vaGetEntrypointType.
-fn entrypoint_show_type(entrypoint: c_int) -> u8 {
+/// vaGetEntrypointType by entrypoint name.
+fn entrypoint_name_show_type(entrypoint: &str) -> u8 {
     match entrypoint {
-        ENTRYPOINT_VLD | ENTRYPOINT_IDCT | ENTRYPOINT_MOCOMP => 1, // decoder
-        ENTRYPOINT_ENCSLICE | ENTRYPOINT_ENCSLICE_LP | ENTRYPOINT_FEI => 2, // encoder
+        "VAEntrypointVLD" | "VAEntrypointIDCT" | "VAEntrypointMoComp" => 1,
+        "VAEntrypointEncSlice" | "VAEntrypointEncSliceLP" | "VAEntrypointFEI" => 2,
         _ => 0,
-    }
-}
-
-/// NetBSD's dlfcn.h does not define RTLD_NODELETE; fall back to no flag.
-#[cfg(not(target_os = "netbsd"))]
-const DL_NODELETE: libc::c_int = libc::RTLD_NODELETE;
-#[cfg(target_os = "netbsd")]
-const DL_NODELETE: libc::c_int = 0;
-
-/// ffLibraryLoadSingle: plain path first, then ".N" suffixes downwards.
-pub(crate) fn load_library(name: &str, max_version: i32) -> Option<*mut c_void> {
-    let plain = CString::new(format!("lib{name}.so")).ok()?;
-    let handle = unsafe { libc::dlopen(plain.as_ptr(), libc::RTLD_LAZY | DL_NODELETE) };
-    if !handle.is_null() {
-        return Some(handle);
-    }
-    for version in (0..=max_version).rev() {
-        let path = CString::new(format!("lib{name}.so.{version}")).ok()?;
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | DL_NODELETE) };
-        if !handle.is_null() {
-            return Some(handle);
-        }
-    }
-    None
-}
-
-pub(crate) fn load_symbol(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
-    let symbol = CString::new(name).ok()?;
-    let pointer = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
-    (!pointer.is_null()).then_some(pointer)
-}
-
-struct VaApi {
-    /// Handles stay open for the lifetime of the borrowed symbols.
-    _libva: *mut c_void,
-    _libva_drm: *mut c_void,
-    va_initialize: VaInitializeFn,
-    va_terminate: VaTerminateFn,
-    va_max_num_profiles: VaMaxNumFn,
-    va_max_num_entrypoints: VaMaxNumFn,
-    va_query_config_profiles: VaQueryProfilesFn,
-    va_query_config_entrypoints: VaQueryEntrypointsFn,
-    va_get_config_attributes: VaGetAttributesFn,
-    va_query_vendor_string: VaQueryVendorStringFn,
-    va_get_display_drm: VaGetDisplayDrmFn,
-}
-
-impl VaApi {
-    /// The load order of detectCodecByVaDrm; both libraries must open.
-    fn load() -> Option<Self> {
-        let libva = load_library("va", 2)?;
-        let libva_drm = load_library("va-drm", 2)?;
-        // SAFETY: the handles outlive the copied symbols and are never closed.
-        Some(unsafe { Self::from_handles(libva, libva_drm)? })
-    }
-
-    unsafe fn from_handles(libva: *mut c_void, libva_drm: *mut c_void) -> Option<Self> {
-        unsafe {
-            Some(Self {
-                _libva: libva,
-                _libva_drm: libva_drm,
-                va_initialize: std::mem::transmute::<*mut c_void, VaInitializeFn>(load_symbol(
-                    libva,
-                    "vaInitialize",
-                )?),
-                va_terminate: std::mem::transmute::<*mut c_void, VaTerminateFn>(load_symbol(
-                    libva,
-                    "vaTerminate",
-                )?),
-                va_max_num_profiles: std::mem::transmute::<*mut c_void, VaMaxNumFn>(load_symbol(
-                    libva,
-                    "vaMaxNumProfiles",
-                )?),
-                va_max_num_entrypoints: std::mem::transmute::<*mut c_void, VaMaxNumFn>(
-                    load_symbol(libva, "vaMaxNumEntrypoints")?,
-                ),
-                va_query_config_profiles: std::mem::transmute::<*mut c_void, VaQueryProfilesFn>(
-                    load_symbol(libva, "vaQueryConfigProfiles")?,
-                ),
-                va_query_config_entrypoints: std::mem::transmute::<*mut c_void, VaQueryEntrypointsFn>(
-                    load_symbol(libva, "vaQueryConfigEntrypoints")?,
-                ),
-                va_get_config_attributes: std::mem::transmute::<*mut c_void, VaGetAttributesFn>(
-                    load_symbol(libva, "vaGetConfigAttributes")?,
-                ),
-                va_query_vendor_string: std::mem::transmute::<*mut c_void, VaQueryVendorStringFn>(
-                    load_symbol(libva, "vaQueryVendorString")?,
-                ),
-                va_get_display_drm: std::mem::transmute::<*mut c_void, VaGetDisplayDrmFn>(
-                    load_symbol(libva_drm, "vaGetDisplayDRM")?,
-                ),
-            })
-        }
-    }
-}
-
-/// vaProfileHasOutput: some entrypoint of the wanted kind whose RT format
-/// attribute is supported.
-unsafe fn profile_has_output(
-    api: &VaApi,
-    display: Display,
-    entrypoints: &mut [c_int],
-    profile: c_int,
-    want: u8,
-) -> bool {
-    unsafe {
-        let mut num_entrypoints = entrypoints.len() as c_int;
-        if (api.va_query_config_entrypoints)(
-            display,
-            profile,
-            entrypoints.as_mut_ptr(),
-            &mut num_entrypoints,
-        ) != VA_STATUS_SUCCESS
-        {
-            return false;
-        }
-        for entrypoint in entrypoints[..num_entrypoints as usize].iter().copied() {
-            if entrypoint_show_type(entrypoint) != want {
-                continue;
-            }
-            let mut attrib = VaConfigAttrib {
-                type_: VA_CONFIG_ATTRIB_RT_FORMAT,
-                value: 0,
-            };
-            if (api.va_get_config_attributes)(display, profile, entrypoint, &mut attrib, 1)
-                == VA_STATUS_SUCCESS
-                && attrib.value != VA_ATTRIB_NOT_SUPPORTED
-                && attrib.value != 0
-            {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -250,100 +98,95 @@ struct CodecResult {
     platform_api: &'static str,
 }
 
-/// One successful display: the codec bitmask split by entrypoint kind.
-unsafe fn query_display(api: &VaApi, display: Display) -> Option<CodecResult> {
-    unsafe {
-        let max_profiles = (api.va_max_num_profiles)(display);
-        let max_entrypoints = (api.va_max_num_entrypoints)(display);
-        if max_profiles <= 0 || max_entrypoints <= 0 {
-            return None;
-        }
-        let mut profiles = vec![0 as c_int; max_profiles as usize];
-        let mut num_profiles = max_profiles;
-        if (api.va_query_config_profiles)(display, profiles.as_mut_ptr(), &mut num_profiles)
-            != VA_STATUS_SUCCESS
-        {
-            return None;
-        }
-
-        let mut entrypoints = vec![0 as c_int; max_entrypoints as usize];
-        let mut decoders = CodecType(0);
-        let mut encoders = CodecType(0);
-        for profile in profiles[..num_profiles as usize].iter().copied() {
-            let type_ = va_profile_to_type(profile);
-            if decoders.0 & type_.0 == 0
-                && profile_has_output(api, display, &mut entrypoints, profile, 1)
-            {
-                decoders.0 |= type_.0;
-            }
-            if encoders.0 & type_.0 == 0
-                && profile_has_output(api, display, &mut entrypoints, profile, 2)
-            {
-                encoders.0 |= type_.0;
-            }
-        }
-        if decoders.0 == 0 && encoders.0 == 0 {
-            return None;
-        }
-        let vendor = (api.va_query_vendor_string)(display);
-        let gpu = if vendor.is_null() {
-            String::new()
-        } else {
-            // SAFETY: vaQueryVendorString returns a NUL-terminated static
-            // string for an initialized display.
-            std::ffi::CStr::from_ptr(vendor).to_string_lossy().into_owned()
+/// Parse one vainfo run: driver string plus profile/entrypoint pairs.
+fn parse_vainfo(text: &str) -> CodecResult {
+    let mut result = CodecResult {
+        gpu: String::new(),
+        decoders: CodecType(0),
+        encoders: CodecType(0),
+        platform_api: "VA-API (DRM)",
+    };
+    let mut current_profile: Option<String> = None;
+    fn apply(result: &mut CodecResult, profile: &Option<String>, entrypoint: &str) {
+        let Some(profile) = profile else {
+            return;
         };
-        Some(CodecResult { gpu, decoders, encoders, platform_api: "VA-API (DRM)" })
+        let type_ = profile_name_to_type(profile);
+        if type_.0 == 0 {
+            return;
+        }
+        match entrypoint_name_show_type(entrypoint) {
+            1 => result.decoders.0 |= type_.0,
+            2 => result.encoders.0 |= type_.0,
+            _ => {},
+        }
     }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("vainfo: Driver version:") {
+            result.gpu = rest.trim().to_string();
+            continue;
+        }
+        if trimmed.starts_with("VAEntrypoint") {
+            let entrypoint = trimmed.split_whitespace().next().unwrap_or("");
+            apply(&mut result, &current_profile, entrypoint);
+            continue;
+        }
+        if let Some((left, right)) = trimmed.split_once(':') {
+            let left = left.trim();
+            let entrypoint = right.trim();
+            if left.starts_with("VAProfile") {
+                current_profile = Some(left.to_string());
+            }
+            if entrypoint.starts_with("VAEntrypoint") {
+                apply(&mut result, &current_profile, entrypoint);
+            }
+        }
+    }
+    result
 }
 
-/// detectCodecByVaDrm: every renderD node answers one VA-API session.
-fn detect_by_va_drm(api: &VaApi) -> Result<Vec<CodecResult>, &'static str> {
+/// detectCodecByVaDrm reduced to vainfo per render node.
+fn detect() -> Result<Vec<CodecResult>, &'static str> {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return Err("opendir(/dev/dri/) failed");
     };
+    let mut nodes: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|entry| entry.path())
+        .collect();
+    nodes.sort();
+
     let mut results = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("renderD") {
-            continue;
-        }
-        let Some(path) = CString::new(entry.path().as_os_str().as_encoded_bytes()).ok() else {
-            continue;
-        };
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            continue;
-        }
-        unsafe {
-            let display = (api.va_get_display_drm)(fd);
-            if !display.is_null() {
-                let (mut major, mut minor) = (0, 0);
-                if (api.va_initialize)(display, &mut major, &mut minor) == VA_STATUS_SUCCESS
-                    && let Some(codec) = query_display(api, display)
-                {
-                    results.push(codec);
+    let mut spawn_failed = false;
+    for node in nodes {
+        let output = std::process::Command::new("vainfo")
+            .args(["--display", "drm", "--device"])
+            .arg(&node)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match output {
+            Err(_) => spawn_failed = true,
+            Ok(output) if output.status.success() => {
+                let result = parse_vainfo(&String::from_utf8_lossy(&output.stdout));
+                if result.decoders.0 != 0 || result.encoders.0 != 0 {
+                    results.push(result);
                 }
-                (api.va_terminate)(display);
-            }
-            libc::close(fd);
+            },
+            Ok(_) => {},
         }
     }
     if results.is_empty() {
+        // Keep upstream's loader error string when vainfo itself is
+        // absent, so the JSON error matches a library-less system.
+        if spawn_failed {
+            return Err("dlopen(libva.so) failed");
+        }
         return Err("No DRM device could initialize VA-API");
     }
     Ok(results)
-}
-
-/// ffDetectCodecNative reduced to the DRM path: load the libraries, walk
-/// /dev/dri, and surface the upstream error when nothing initializes.
-fn detect() -> Result<Vec<CodecResult>, &'static str> {
-    // FF_SUPPRESS_IO: libva prints driver-probing noise ("libva error: …")
-    // straight to stderr while initializing DRM displays.
-    let _guard = crate::util::SuppressIoGuard::new();
-    let Some(api) = VaApi::load() else {
-        return Err("dlopen(libva.so) failed");
-    };
-    detect_by_va_drm(&api)
 }
 
 /// Module options: showType both, splitGPU off (ffInitCodecOptions).
@@ -488,15 +331,30 @@ pub fn json(_instance: &Instance) -> JsonOutcome {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn maps_va_profiles_and_entrypoints() {
-        assert_eq!(super::va_profile_to_type(19).0, 1 << 13); // VP9Profile0
-        assert_eq!(super::va_profile_to_type(17).0, 1 << 12); // HEVCMain
-        assert_eq!(super::va_profile_to_type(0).0, 1 << 5); // MPEG2Simple
-        assert_eq!(super::va_profile_to_type(11).0, 1 << 2); // H263Baseline
-        assert_eq!(super::va_profile_to_type(999).0, 0);
-        assert_eq!(super::entrypoint_show_type(1), 1); // VLD decodes
-        assert_eq!(super::entrypoint_show_type(6), 2); // EncSlice encodes
-        assert_eq!(super::entrypoint_show_type(10), 0); // VideoProc is neither
+    fn maps_profile_and_entrypoint_names() {
+        assert_eq!(super::profile_name_to_type("VAProfileVP9Profile0").0, 1 << 13);
+        assert_eq!(super::profile_name_to_type("VAProfileHEVCMain10").0, 1 << 12);
+        assert_eq!(super::profile_name_to_type("VAProfileMPEG2Simple").0, 1 << 5);
+        assert_eq!(super::profile_name_to_type("VAProfileH263Baseline").0, 1 << 2);
+        assert_eq!(super::profile_name_to_type("VAProfileNone").0, 0);
+        assert_eq!(super::entrypoint_name_show_type("VAEntrypointVLD"), 1);
+        assert_eq!(super::entrypoint_name_show_type("VAEntrypointEncSlice"), 2);
+        assert_eq!(super::entrypoint_name_show_type("VAEntrypointVideoProc"), 0);
+    }
+
+    #[test]
+    fn parses_vainfo_listing() {
+        let text = "vainfo: VA-API version: 1.22 (libva 2.22.0)
+vainfo: Driver version: VA-API NVDEC driver [direct backend]
+vainfo: Supported profile and entrypoints
+      VAProfileH264High               :	VAEntrypointVLD
+                                          VAEntrypointEncSlice
+      VAProfileVP9Profile0            :	VAEntrypointVLD
+";
+        let result = super::parse_vainfo(text);
+        assert_eq!(result.gpu, "VA-API NVDEC driver [direct backend]");
+        assert_eq!(result.decoders.0, super::H264.0 | super::VP9.0);
+        assert_eq!(result.encoders.0, super::H264.0);
     }
 
     #[test]
