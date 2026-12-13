@@ -51,17 +51,6 @@ fn detect_by_utmp() -> Vec<User> {
         let b = field(rec, offset, 2);
         i16::from_le_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)])
     };
-    let read_time = |rec: &[u8], offset: usize| -> i64 {
-        let size = std::mem::size_of::<libc::time_t>();
-        let b = field(rec, offset, size);
-        let mut buf = [0u8; 8];
-        buf[..b.len()].copy_from_slice(b);
-        if size == 4 {
-            i64::from(i32::from_le_bytes(buf[..4].try_into().unwrap_or_default()))
-        } else {
-            i64::from_le_bytes(buf)
-        }
-    };
     for rec in content.chunks(record) {
         if rec.len() < record {
             break;
@@ -69,9 +58,16 @@ fn detect_by_utmp() -> Vec<User> {
         if read_i16(rec, std::mem::offset_of!(libc::utmpx, ut_type)) != libc::USER_PROCESS {
             continue;
         }
+        // The utmp file format stores ut_tv as 32-bit sec+usec (glibc
+        // converts to utmpx's timeval in getutxent); reading 64-bit
+        // fields here would fold tv_usec into tv_sec.
         let tv_off = std::mem::offset_of!(libc::utmpx, ut_tv);
-        let tv_sec = read_time(rec, tv_off + std::mem::offset_of!(libc::timeval, tv_sec));
-        let tv_usec = read_time(rec, tv_off + std::mem::offset_of!(libc::timeval, tv_usec));
+        let read_u32 = |offset: usize| -> u32 {
+            let b = field(rec, offset, 4);
+            u32::from_le_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0), b.get(2).copied().unwrap_or(0), b.get(3).copied().unwrap_or(0)])
+        };
+        let tv_sec = i64::from(read_u32(tv_off));
+        let tv_usec = i64::from(read_u32(tv_off + 4));
         let name = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_user), 32));
         let host = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_host), 256));
         let line = c_array_str(field(rec, std::mem::offset_of!(libc::utmpx, ut_line), 32));

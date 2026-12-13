@@ -105,7 +105,9 @@ fn detect_name_from_path(device_ino: impl Into<u64>, base: &std::path::Path) -> 
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        let Ok(entry_stat) = entry.metadata() else {
+        // fs::metadata follows the by-label symlink to the device node;
+        // DirEntry::metadata would stat the symlink itself (wrong inode).
+        let Ok(entry_stat) = std::fs::metadata(entry.path()) else {
             continue;
         };
         if entry_stat.ino() == device_ino {

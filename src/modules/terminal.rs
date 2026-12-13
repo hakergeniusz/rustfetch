@@ -1083,9 +1083,13 @@ fn get_terminal_version(process_name: &str, exe: &str) -> String {
 /// ttyname of an fd, via /proc/self/fd (the symlink target is the device
 /// path, e.g. /dev/pts/3).
 fn tty_name_fd(fd: i32) -> String {
-    std::fs::read_link(format!("/proc/self/fd/{fd}"))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    // /proc/self/fd/N is a symlink to the device path for ttys (and to
+    // pipe:[..]/socket:[..] for non-ttys, where ttyname would return
+    // NULL); only real device paths count.
+    match std::fs::read_link(format!("/proc/self/fd/{fd}")) {
+        Ok(path) if path.to_string_lossy().starts_with("/dev/") => path.to_string_lossy().into_owned(),
+        _ => String::new(),
+    }
 }
 
 /// Wrapper processes the shell walk skips; a process whose name equals the
