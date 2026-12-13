@@ -533,11 +533,24 @@ pub struct DisplayResult {
     pub platform_api: &'static str,
 }
 
+/// ffEdidIsValid: length a multiple of 128, the fixed header, and a zero
+/// byte sum over the first block.
+fn edid_is_valid(data: &[u8]) -> bool {
+    const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+    data.len() >= 128
+        && data.len().is_multiple_of(128)
+        && data[..8] == HEADER
+        && data[..128].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0
+}
+
 /// fastfetch's `drmParseSysfs` (src/detection/displayserver/linux/drm.c):
-/// connected DRM connectors, resolution from `modes`, and EDID metadata only
-/// when the 128-byte block has a valid header and a zero checksum. Parity
-/// mode uses this path because that is what fastfetch 2.71.0 reported on the
-/// reference host (`platformApi: sysfs-drm`).
+/// connected DRM connectors, resolution from `modes`, then EDID metadata
+/// (name replaces the connector name, preferred timing, physical size,
+/// HDR status, manufacture date, serial) when the EDID passes
+/// ffEdidIsValid. Upstream 2.72 fixed this path reading the `modes` file
+/// in place of `edid`, which had silently disabled all EDID data in
+/// 2.71.0. Parity mode uses this path because that is what fastfetch
+/// reported on the reference host (`platformApi: sysfs-drm`).
 fn drm_sysfs_displays() -> Option<Vec<DisplayResult>> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     let mut out = Vec::new();
@@ -567,12 +580,38 @@ fn drm_sysfs_displays() -> Option<Vec<DisplayResult>> {
             continue;
         }
 
-        // fastfetch 2.71.0's sysfs-DRM detector on the parity reference host
-        // reports the connector name and resolution only: EDID metadata is
-        // not applied (the available blob is not one its parser accepts), so
-        // refresh/physical size stay zero and the generated id is 0. Mirror
-        // that exactly rather than rustfetch's richer EDID enrichment.
-        let name = connector.to_string();
+        // Upstream 2.72 `drmParseSysfs`: without a valid EDID the row is
+        // the connector name and the `modes` resolution only (the id is
+        // 0 in this path); a valid EDID replaces the name and fills the
+        // preferred timing, physical size, HDR status, manufacture date
+        // and serial.
+        let mut name = connector.to_string();
+        let mut preferred_width = 0;
+        let mut preferred_height = 0;
+        let mut preferred_refresh = 0.0;
+        let mut physical_width = 0;
+        let mut physical_height = 0;
+        let mut hdr_status = HDR_UNKNOWN;
+        let mut manufacture_year = 0;
+        let mut manufacture_week = 0;
+        let mut serial = String::new();
+
+        let edid_data = std::fs::read(path.join("edid")).unwrap_or_default();
+        if edid_is_valid(&edid_data) {
+            name = monitor_name(&edid_data).unwrap_or_else(|| vendor_and_model(&edid_data));
+            let (pw, ph, pr) = preferred_timing(&edid_data);
+            preferred_width = pw.unwrap_or(0);
+            preferred_height = ph.unwrap_or(0);
+            preferred_refresh = pr.unwrap_or(0.0);
+            (physical_width, physical_height) = physical_size(&edid_data);
+            hdr_status = if hdr_compatible(&edid_data) { HDR_SUPPORTED } else { HDR_UNSUPPORTED };
+            if let Some((year, week)) = manufacture_date(&edid_data) {
+                manufacture_year = year;
+                manufacture_week = week;
+            }
+            serial = descriptor_serial(&edid_data).unwrap_or_default();
+        }
+
         let built_in = connector.contains("eDP") || connector.contains("LVDS");
         out.push(DisplayResult {
             id: 0,
@@ -582,18 +621,18 @@ fn drm_sysfs_displays() -> Option<Vec<DisplayResult>> {
             height,
             refresh: 0.0,
             dpi: 96,
-            preferred_width: 0,
-            preferred_height: 0,
-            preferred_refresh: 0.0,
-            physical_width: 0,
-            physical_height: 0,
+            preferred_width,
+            preferred_height,
+            preferred_refresh,
+            physical_width,
+            physical_height,
             rotation: 0,
             bit_depth: 0,
-            hdr_status: HDR_UNKNOWN,
+            hdr_status,
             display_type: if built_in { TYPE_BUILTIN } else { TYPE_EXTERNAL },
-            manufacture_year: 0,
-            manufacture_week: 0,
-            serial: String::new(),
+            manufacture_year,
+            manufacture_week,
+            serial,
             platform_api: "sysfs-drm",
         });
     }
@@ -756,4 +795,66 @@ pub fn json(_instance: &Instance) -> JsonOutcome {
         arr.push_value(obj);
     }
     JsonOutcome::Result(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edid_with_checksum(blocks: usize) -> Vec<u8> {
+        let mut data = vec![0u8; blocks * 128];
+        data[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        let sum: u8 = data[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        data[127] = 0u8.wrapping_sub(sum);
+        data
+    }
+
+    #[test]
+    fn edid_validity_matches_ffedidisvalid() {
+        assert!(edid_is_valid(&edid_with_checksum(1)));
+        assert!(edid_is_valid(&edid_with_checksum(2)));
+        // Truncated and non-multiple lengths are invalid...
+        assert!(!edid_is_valid(&edid_with_checksum(1)[..100]));
+        let mut odd = edid_with_checksum(2);
+        odd.pop();
+        assert!(!edid_is_valid(&odd));
+        // ...as are a bad header and a broken checksum.
+        let mut bad_header = edid_with_checksum(1);
+        bad_header[1] = 0x00;
+        bad_header[127] = bad_header[127].wrapping_add(1);
+        assert!(!edid_is_valid(&bad_header));
+        let mut bad_sum = edid_with_checksum(1);
+        bad_sum[127] = bad_sum[127].wrapping_add(1);
+        assert!(!edid_is_valid(&bad_sum));
+        assert!(!edid_is_valid(&[]));
+    }
+
+    #[test]
+    fn hdr_compatible_ignores_partial_extension_blocks() {
+        // Upstream 2.72: only complete 128-byte extension blocks count.
+        let mut data = edid_with_checksum(2);
+        data.truncate(200);
+        data[128] = 0x02;
+        data[129] = 0x03;
+        data[130] = 0x07;
+        data[132] = 0xE2;
+        data[133] = 0x06;
+        assert!(!hdr_compatible(&data));
+        // The same block complete at 256 bytes is HDR-capable.
+        let mut full = edid_with_checksum(2);
+        full[128] = 0x02;
+        full[129] = 0x03;
+        full[130] = 0x07;
+        full[132] = 0xE2;
+        full[133] = 0x06;
+        assert!(hdr_compatible(&full));
+        // And a block whose data length runs past the checksum byte is
+        // capped at 127, so a header at 126 cannot read past it.
+        let mut capped = edid_with_checksum(2);
+        capped[128] = 0x02;
+        capped[129] = 0x03;
+        capped[130] = 200;
+        capped[126] = 0xE2;
+        assert!(!hdr_compatible(&capped));
+    }
 }
