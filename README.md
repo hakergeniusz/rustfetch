@@ -142,6 +142,16 @@ line — byte-for-byte identical to HyFetch 2.1.1.
   or `"logo": { "hyfetch": { "preset": "NAME" } }`.
 - **Module-specific custom keys** — `{index}`, `{name}`, `{type}`, `{guid}`
   etc. expand through the prebuilt-key layouts.
+- **Fake uptime (rustfetch-only)** — freeze the Uptime module at an exact
+  duration with `--uptime-fake "67 days"` (config `fakeUptime`), or pretend
+  the machine booted at a given date/time with
+  `--uptime-fake-boot-time "2024-01-01 08:00:00"` (config `fakeBootTime`) so
+  uptime keeps counting up like a real boot. Durations accept units
+  (`1h 30m`, `1.5 hours`; a bare number is seconds); boot times are local
+  wall-clock unless a `Z`/`+HH:MM` suffix is given. The CLI wins over the
+  config entry, an exact duration wins over a boot time, and parity mode
+  (`RUSTFETCH_PARITY_VERSION=1`) ignores both. Nothing in the output marks
+  the value as faked.
 - **`--gen-config`**, `--format json`, `--pipe`, watch mode, key languages,
   per-module formatters, image-protocol logos, spin logo and zsh completion.
 - **Fast**: the core modules read procfs/sysfs/DMI directly with no

@@ -357,6 +357,17 @@ pub struct Cli {
 
     /// `--player-name <str>`: the media module's explicit MPRIS bus.
     pub player_name: Option<String>,
+    /// `--uptime-fake <duration>`: rustfetch-only. Freeze the uptime
+    /// module at an exact duration ("67 days", "1h 30m"; a bare number
+    /// is seconds). Like the module config's `fakeUptime`, but the
+    /// command line wins.
+    pub uptime_fake: Option<String>,
+    /// `--uptime-fake-boot-time <datetime>`: rustfetch-only. Pretend
+    /// the machine booted at the given local date/time, so uptime
+    /// keeps counting up like a real boot time. The config's
+    /// `fakeBootTime` twin; the command line wins. An exact
+    /// `--uptime-fake` (from either source) takes precedence.
+    pub uptime_fake_boot_time: Option<String>,
     /// `--disable-linewrap <?bool>`: `\e[?7l` before output, `\e[?7h` at
     /// the end; both pipe-disabled.
     pub disable_linewrap: Option<bool>,
@@ -486,6 +497,8 @@ impl Cli {
             show_errors: None,
             stat: None,
             player_name: None,
+            uptime_fake: None,
+            uptime_fake_boot_time: None,
             disable_linewrap: None,
             hide_cursor: None,
             key_value_separator: None,
@@ -959,6 +972,12 @@ impl Cli {
                 },
                 "--player-name" => {
                     cli.player_name = Some(parse_string(key, value));
+                },
+                "--uptime-fake" => {
+                    cli.uptime_fake = Some(parse_string(key, value));
+                },
+                "--uptime-fake-boot-time" => {
+                    cli.uptime_fake_boot_time = Some(parse_string(key, value));
                 },
                 "--disable-linewrap" => {
                     cli.disable_linewrap = Some(parse_boolean(value));
