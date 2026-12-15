@@ -203,6 +203,30 @@ fn config_exact_overrides_invalid_cli_boot_time() {
 }
 
 #[test]
+fn bare_uptime_entry_is_validated_beside_object_entries() {
+    // The object entry's exact duration wins for its own job, but the
+    // bare "uptime" entry runs with no config options at all, so the
+    // invalid CLI boot value is its effective source and must fail
+    // up front instead of mid-render.
+    let config = write_config("{\"modules\":[{\"type\":\"uptime\",\"fakeUptime\":\"2 days\"},\"uptime\"]}");
+    let (stdout, stderr, ok) = run(
+        &[
+            "-c",
+            config.to_str().unwrap_or_else(|| panic!("config path is not UTF-8: {}", config.display())),
+            "--pipe",
+            "--logo",
+            "none",
+            "--uptime-fake-boot-time",
+            "banana",
+        ],
+        false,
+    );
+    assert!(!ok, "bare entry accepted invalid CLI boot value: {stdout}");
+    assert!(stderr.contains("usage"), "no usage message for bare entry: {stderr}");
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
 fn parity_mode_ignores_fake_uptime() {
     let (pipe, stderr, ok) = run(
         &["--pipe", "--structure", "Uptime", "--logo", "none", "--uptime-fake", "67 days"],

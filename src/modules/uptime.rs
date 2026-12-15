@@ -345,32 +345,38 @@ fn fake_from_instance(instance: &Instance) -> Option<FakeUptime> {
 /// emits its toggles or alternate-screen bytes - there is no terminal
 /// state to restore because none was changed yet. Each probe resolves
 /// exactly what the runtime selector would resolve for that entry
-/// (CLI values kept): a config object entry short-circuits the
-/// entry-less probe, because a config exact duration wins over a CLI
+/// (CLI values kept): every config object entry is probed with its
+/// own options, and the entry-less probe runs when a bare uptime
+/// entry would execute (or no object entry was probed, e.g. the
+/// default preset), because a config exact duration wins over a CLI
 /// boot time at runtime and must not be masked by validating the CLI
-/// boot value in isolation.
+/// boot value in isolation - while a bare entry has no config exact
+/// to shadow it and must still be validated up front.
 pub fn validate_options(instance: &Instance, config: Option<&crate::config::Config>, use_config_entries: bool) {
     if crate::parity::enabled() {
         return;
     }
     let mut probed_config_entry = false;
+    let mut has_bare_entry = false;
     if use_config_entries
         && let Some(config) = config
     {
         for entry in &config.entries {
-            if let crate::config::Entry::Object { type_, opts } = entry
-                && type_.eq_ignore_ascii_case("uptime")
-            {
-                probed_config_entry = true;
-                let mut probe = instance.clone();
-                probe.entry = *opts;
-                let _ = fake_from_instance(&probe);
+            match entry {
+                crate::config::Entry::Object { type_, opts } if type_.eq_ignore_ascii_case("uptime") => {
+                    probed_config_entry = true;
+                    let mut probe = instance.clone();
+                    probe.entry = *opts;
+                    let _ = fake_from_instance(&probe);
+                },
+                crate::config::Entry::Simple(name) if name.eq_ignore_ascii_case("uptime") => {
+                    has_bare_entry = true;
+                },
+                _ => {},
             }
         }
     }
-    if !probed_config_entry {
-        // Bare uptime entries (and the default preset) run with no
-        // config entry, so the CLI values are the effective source.
+    if has_bare_entry || !probed_config_entry {
         let mut probe = instance.clone();
         probe.entry = None;
         let _ = fake_from_instance(&probe);
