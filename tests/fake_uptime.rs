@@ -59,7 +59,12 @@ fn json_uptime_ms(json: &str) -> u64 {
 }
 
 fn write_config(contents: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("rustfetch-fake-uptime-test-{}.jsonc", std::process::id()));
+    // Unique per call: tests in this binary run in parallel threads
+    // sharing one pid, and two fixtures must never overwrite or
+    // delete each other's file mid-read.
+    static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rustfetch-fake-uptime-test-{}-{id}.jsonc", std::process::id()));
     std::fs::write(&path, contents).unwrap_or_else(|err| panic!("write {} failed: {err}", path.display()));
     path
 }
@@ -146,6 +151,31 @@ fn config_entry_fake_uptime_and_boot_time() {
     assert!(ok, "config fakeBootTime failed: {stderr}");
     let uptime = json_uptime_ms(&json);
     assert!(uptime >= before - 1_704_067_200_000 && uptime <= after - 1_704_067_200_000);
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
+fn cli_fake_overrides_invalid_config_values() {
+    // Validation must resolve the same effective source as runtime:
+    // with a CLI exact duration the config entry is never read, so
+    // even invalid config values must not fail startup.
+    let config = write_config(
+        "{\"modules\":[{\"type\":\"uptime\",\"fakeUptime\":\"banana\",\"fakeBootTime\":\"also-not-a-date\"}]}",
+    );
+    let (pipe, stderr, ok) = run(
+        &[
+            "-c",
+            config.to_str().unwrap_or_else(|| panic!("config path is not UTF-8: {}", config.display())),
+            "--pipe",
+            "--logo",
+            "none",
+            "--uptime-fake",
+            "2 days",
+        ],
+        false,
+    );
+    assert!(ok, "CLI-overridden invalid config failed startup: {stderr}");
+    assert!(pipe.contains("Uptime: 2 days"), "CLI fake did not win: {pipe}");
     let _ = std::fs::remove_file(&config);
 }
 

@@ -359,9 +359,11 @@ pub fn validate_options(instance: &Instance, config: Option<&crate::config::Conf
             if let crate::config::Entry::Object { type_, opts } = entry
                 && type_.eq_ignore_ascii_case("uptime")
             {
+                // Keep the CLI values on the probe: validation must
+                // resolve the same effective source as the runtime
+                // selector (a CLI exact duration means an invalid
+                // config entry is never read, so it must not error).
                 let mut probe = instance.clone();
-                probe.uptime_fake = None;
-                probe.uptime_fake_boot_time = None;
                 probe.entry = *opts;
                 let _ = fake_from_instance(&probe);
             }
