@@ -132,6 +132,15 @@ pub struct Instance {
     /// general.playerName: the media module's explicit MPRIS bus, CLI
     /// `--player-name` over the config value.
     pub player_name: String,
+    /// `--uptime-fake <duration>`: the uptime module's frozen exact
+    /// duration (rustfetch-only; the module config's `fakeUptime`
+    /// entry is the twin). CLI wins over the config entry.
+    pub uptime_fake: Option<String>,
+    /// `--uptime-fake-boot-time <datetime>`: the uptime module's
+    /// pretended boot instant (rustfetch-only; config twin
+    /// `fakeBootTime`). CLI wins over the config entry; an exact
+    /// fake duration from either source wins over this.
+    pub uptime_fake_boot_time: Option<String>,
     /// ffStart's reset already went out (the image printers flush it
     /// ahead of their raw dumps); the renderer skips its own.
     pub ff_started: Cell<bool>,
@@ -187,6 +196,8 @@ impl Clone for Instance {
             display: self.display.clone(),
             display_format: self.display_format.clone(),
             player_name: self.player_name.clone(),
+            uptime_fake: self.uptime_fake.clone(),
+            uptime_fake_boot_time: self.uptime_fake_boot_time.clone(),
             title_fqdn: Cell::new(self.title_fqdn.get()),
             gnome_settings: self.gnome_settings.clone(),
             pending_exit: self.pending_exit.clone(),
@@ -245,6 +256,8 @@ impl Instance {
             entry: None,
             title_fqdn: Cell::new(false),
             player_name,
+            uptime_fake: cli.uptime_fake.clone(),
+            uptime_fake_boot_time: cli.uptime_fake_boot_time.clone(),
             // ffStart's globals (init.c:112): both toggles are computed
             // pipe-disabled, gating the ffStart prefixes and the ffFinish
             // restores alike.

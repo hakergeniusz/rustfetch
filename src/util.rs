@@ -314,7 +314,7 @@ pub(crate) struct LocalDateTime {
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 /// Out-of-range days overflow linearly, matching mktime normalization
 /// (Feb 29 in a non-leap year is Mar 1).
-fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -714,6 +714,14 @@ fn epoch_from_local_in(source: &TzSource, wall: i64) -> i64 {
     } else {
         wall - i64::from(off2)
     }
+}
+
+/// Interpret a local wall-clock second count (days_from_civil * 86400 +
+/// time of day) as an epoch second in the process timezone - the
+/// inverse of local_from_epoch, for parsing user-supplied local
+/// date/time strings.
+pub fn epoch_from_local_wall(wall_secs: i64) -> i64 {
+    epoch_from_local_in(tz_source(), wall_secs)
 }
 
 /// ffTimeToFullStr: "<date>T<time>.<millis><offset>" in the local zone.

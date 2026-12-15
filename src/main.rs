@@ -469,6 +469,11 @@ fn main() {
     LINEWRAP_RESTORE.store(instance.disable_linewrap, std::sync::atomic::Ordering::Relaxed);
     CURSOR_RESTORE.store(instance.hide_cursor, std::sync::atomic::Ordering::Relaxed);
 
+    // Fake-uptime values are validated before ffStart/the renderer emit
+    // any terminal toggles, so a usage error never strands the terminal
+    // in the alternate screen or with linewrap/cursor toggled off.
+    crate::modules::uptime::validate_options(&instance, config.as_ref(), !structure_given);
+
     if cli.format_json {
         // The JSON-config prepare pass parses the prepare-pass modules'
         // args ahead of ffStart, so their color errors abort before the

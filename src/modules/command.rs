@@ -178,6 +178,8 @@ mod tests {
                 show_errors: None,
                 stat: None,
                 player_name: None,
+                uptime_fake: None,
+                uptime_fake_boot_time: None,
                 disable_linewrap: None,
                 hide_cursor: None,
                 key_value_separator: None,

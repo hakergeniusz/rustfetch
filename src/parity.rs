@@ -7,6 +7,9 @@
 //!     `ESC[?7l` / `ESC[?7h` toggles are emitted in TTY mode.
 //!   * the Display module uses fastfetch's sysfs-DRM detection path rather
 //!     than the mutter D-Bus path.
+//!   * the rustfetch-only fake uptime options (`--uptime-fake`,
+//!     `--uptime-fake-boot-time`, config `fakeUptime`/`fakeBootTime`) are
+//!     ignored, so parity runs always report the real uptime.
 //!
 //! Normal (non-parity) invocations are unchanged.
 
