@@ -105,7 +105,9 @@ fn parse_duration_millis(text: &str) -> Option<u64> {
         total_ms += num * factor_ms;
         components += 1;
     }
-    if components == 0 || !total_ms.is_finite() || total_ms < 0.0 || total_ms > u64::MAX as f64 {
+    // u64::MAX as f64 rounds up to 2^64, so compare against 2^64
+    // itself: the cast below must never see (or saturate from) it.
+    if components == 0 || !total_ms.is_finite() || total_ms < 0.0 || total_ms >= 18_446_744_073_709_551_616.0 {
         return None;
     }
     Some(total_ms.round() as u64)
@@ -219,12 +221,42 @@ fn parse_boot_time_millis(text: &str) -> Option<u64> {
     let wall = util::days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
     let epoch_secs = match offset_secs {
         Some(offset) => wall - offset,
-        None => util::epoch_from_local_wall(wall),
+        None => {
+            let epoch = util::epoch_from_local_wall(wall);
+            // A wall time inside a spring-forward DST gap does not
+            // exist: converting it back lands on a different clock
+            // reading, which is a usage error, not a silent shift.
+            if epoch > 0 {
+                let back = util::local_from_epoch(epoch as u64);
+                if back.year != year
+                    || back.month != month
+                    || back.day != day as u32
+                    || back.hour != hour as u32
+                    || back.minute != minute as u32
+                    || back.second != second as u32
+                {
+                    return None;
+                }
+            }
+            epoch
+        },
     };
     if epoch_secs <= 0 {
         return None;
     }
     Some((epoch_secs as u64) * 1000 + millis)
+}
+
+/// Seconds-to-milliseconds for JSON float config values, rejecting
+/// negative, non-finite and out-of-u64-range inputs before casting
+/// (2^64 is where the cast would saturate instead of failing).
+fn float_seconds_to_millis(secs: f64) -> Option<u64> {
+    let ms = secs * 1000.0;
+    if secs >= 0.0 && ms.is_finite() && ms < 18_446_744_073_709_551_616.0 {
+        Some(ms as u64)
+    } else {
+        None
+    }
 }
 
 /// The module config entry's fake duration in milliseconds: a string
@@ -235,7 +267,7 @@ fn config_fake_duration(entry: Option<&crate::jsonc::Value>, key: &str) -> Optio
         crate::jsonc::Value::Str(text) => parse_duration_millis(text),
         crate::jsonc::Value::Int(secs) if *secs >= 0 => (*secs as u64).checked_mul(1000),
         crate::jsonc::Value::UInt(secs) => secs.checked_mul(1000),
-        crate::jsonc::Value::Float(secs) if *secs >= 0.0 => Some((secs * 1000.0) as u64),
+        crate::jsonc::Value::Float(secs) => float_seconds_to_millis(*secs),
         _ => None,
     };
     match parsed {
@@ -254,7 +286,7 @@ fn config_fake_boot(entry: Option<&crate::jsonc::Value>, key: &str) -> Option<u6
         crate::jsonc::Value::Str(text) => parse_boot_time_millis(text),
         crate::jsonc::Value::Int(secs) if *secs > 0 => (*secs as u64).checked_mul(1000),
         crate::jsonc::Value::UInt(secs) if *secs > 0 => secs.checked_mul(1000),
-        crate::jsonc::Value::Float(secs) if *secs > 0.0 => Some((*secs * 1000.0) as u64),
+        crate::jsonc::Value::Float(secs) if *secs > 0.0 => float_seconds_to_millis(*secs),
         _ => None,
     };
     match parsed {
@@ -283,6 +315,14 @@ fn fake_from_instance(instance: &Instance) -> Option<FakeUptime> {
         None => config_fake_duration(instance.entry, "fakeUptime"),
     };
     if let Some(ms) = exact {
+        // The derived boot time (now - exact) must stay after the
+        // epoch: at or past it, boot_time would clamp to the zero
+        // sentinel and JSON would emit an empty bootTime forever.
+        if ms >= now_millis() {
+            fake_usage_exit(
+                "the exact fake uptime must be shorter than the time since 1970-01-01 (its derived boot time would be before the Unix epoch)",
+            );
+        }
         return Some(FakeUptime::Exact(ms));
     }
     let boot = match &instance.uptime_fake_boot_time {
@@ -298,6 +338,35 @@ fn fake_from_instance(instance: &Instance) -> Option<FakeUptime> {
         fake_usage_exit("the fake boot time must be in the past");
     }
     Some(FakeUptime::Boot(boot))
+}
+
+/// Validate every fake-uptime source that could apply (the CLI flags,
+/// then each config uptime entry when the config modules are in use)
+/// before any terminal setup runs, so a usage error exits before the
+/// renderer emits its toggles or alternate-screen bytes - there is no
+/// terminal state to restore because none was changed yet.
+pub fn validate_options(instance: &Instance, config: Option<&crate::config::Config>, use_config_entries: bool) {
+    if crate::parity::enabled() {
+        return;
+    }
+    let mut probe = instance.clone();
+    probe.entry = None;
+    let _ = fake_from_instance(&probe);
+    if use_config_entries
+        && let Some(config) = config
+    {
+        for entry in &config.entries {
+            if let crate::config::Entry::Object { type_, opts } = entry
+                && type_.eq_ignore_ascii_case("uptime")
+            {
+                let mut probe = instance.clone();
+                probe.uptime_fake = None;
+                probe.uptime_fake_boot_time = None;
+                probe.entry = *opts;
+                let _ = fake_from_instance(&probe);
+            }
+        }
+    }
 }
 
 /// detect() with the instance's fake-uptime options applied; nothing
@@ -321,7 +390,7 @@ pub fn run(instance: &Instance) -> Vec<Row> {
         return Vec::new();
     };
     // The module prints ffDurationAppendNum((uptime + 500) / 1000).
-    let total_seconds = (uptime.uptime + 500) / 1000;
+    let total_seconds = uptime.uptime.saturating_add(500) / 1000;
     let Some(format) = crate::modules::entry_format(instance.entry) else {
         let mut value = String::new();
         crate::format::duration_append_num(&mut value, total_seconds, &instance.display_format);
@@ -398,6 +467,10 @@ mod tests {
         assert_eq!(parse_duration_millis("-5 days"), None);
         assert_eq!(parse_duration_millis("3 fortnights"), None);
         assert_eq!(parse_duration_millis("days"), None);
+        // 2^64 milliseconds: u64::MAX as f64 rounds up to this, so the
+        // guard must reject the boundary itself, not saturate to MAX.
+        assert_eq!(parse_duration_millis("18446744073709551616ms"), None);
+        assert_eq!(parse_duration_millis("1e30ms"), None);
     }
 
     #[test]

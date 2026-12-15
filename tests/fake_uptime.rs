@@ -26,6 +26,24 @@ fn run(args: &[&str], parity: bool) -> (String, String, bool) {
     )
 }
 
+fn run_with_env(args: &[&str], extra: &[(&str, &str)]) -> (String, String, bool) {
+    let mut command = Command::new(BIN);
+    command
+        .args(args)
+        .env("NO_CONFIG", "1")
+        .env_remove("RUSTFETCH_PARITY_VERSION")
+        .env_remove("TZ");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let out = command.output().unwrap_or_else(|err| panic!("spawn rustfetch {args:?} failed: {err}"));
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
 fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -153,4 +171,122 @@ fn invalid_fake_values_are_usage_errors() {
     );
     assert!(!ok, "future boot time accepted: {stdout}");
     assert!(stderr.contains("usage"), "no usage message for future boot time: {stderr}");
+
+    // An exact duration at/past the Unix epoch would derive a
+    // boot time of zero (empty bootTime forever); reject it.
+    let (stdout, stderr, ok) = run(&["--pipe", "--structure", "Uptime", "--uptime-fake", "100 years"], false);
+    assert!(!ok, "pre-epoch derived boot time accepted: {stdout}");
+    assert!(stderr.contains("usage"), "no usage message for 100 years: {stderr}");
+
+    // A JSON float duration that overflows u64 milliseconds must be a
+    // usage error, not a saturated u64::MAX.
+    let config = write_config("{\"modules\":[{\"type\":\"uptime\",\"fakeUptime\":1e30}]}");
+    let (stdout, stderr, ok) = run(&["-c", config.to_str().unwrap_or_else(|| panic!("config path is not UTF-8: {}", config.display())), "--pipe"], false);
+    assert!(!ok, "float-overflow duration accepted: {stdout}");
+    assert!(stderr.contains("usage"), "no usage message for float overflow: {stderr}");
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
+fn dst_gap_boot_time_is_a_usage_error() {
+    // 2024-03-10 02:30 never happens in US Eastern (spring forward);
+    // 01:30 does. A spawned process gets a fresh timezone cache.
+    let tz = [("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2")];
+    let (stdout, stderr, ok) = run_with_env(
+        &["--pipe", "--structure", "Uptime", "--logo", "none", "--uptime-fake-boot-time", "2024-03-10 02:30:00"],
+        &tz,
+    );
+    assert!(!ok, "DST-gap boot time accepted: {stdout}");
+    assert!(stderr.contains("usage"), "no usage message for DST gap: {stderr}");
+
+    let (pipe, stderr, ok) = run_with_env(
+        &["--pipe", "--structure", "Uptime", "--logo", "none", "--uptime-fake-boot-time", "2024-03-10 01:30:00"],
+        &tz,
+    );
+    assert!(ok, "valid pre-gap boot time rejected: {stderr}");
+    assert!(pipe.contains("Uptime:"), "missing uptime row: {pipe}");
+}
+
+#[cfg(unix)]
+mod pty {
+    use super::*;
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// An invalid fake value must exit before the renderer emits any
+    /// terminal toggles or the watch alternate screen - there is no
+    /// terminal state to restore because none was changed yet.
+    #[test]
+    fn invalid_fake_exits_before_terminal_setup() {
+        let master_fd = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+            .unwrap_or_else(|err| panic!("openpt failed: {err}"));
+        rustix::pty::grantpt(&master_fd).unwrap_or_else(|err| panic!("grantpt failed: {err}"));
+        rustix::pty::unlockpt(&master_fd).unwrap_or_else(|err| panic!("unlockpt failed: {err}"));
+        let slave_name = rustix::pty::ptsname(&master_fd, Vec::new()).unwrap_or_else(|err| panic!("ptsname failed: {err}"));
+        let master = std::fs::File::from(master_fd);
+        rustix::termios::tcsetwinsize(
+            &master,
+            rustix::termios::Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 },
+        )
+        .unwrap_or_else(|err| panic!("set winsize failed: {err}"));
+        let slave_path = slave_name.to_str().unwrap_or_else(|_| panic!("ptsname is not UTF-8")).to_owned();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .unwrap_or_else(|err| panic!("open slave failed: {err}"));
+        let slave_err = slave.try_clone().unwrap_or_else(|err| panic!("clone slave failed: {err}"));
+
+        let mut child = Command::new(BIN)
+            .args([
+                "--watch", "1",
+                "--logo", "none",
+                "--structure", "Uptime",
+                "--hide-cursor", "true",
+                "--disable-linewrap", "true",
+                "--uptime-fake", "banana",
+            ])
+            .env("NO_CONFIG", "1")
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .env_remove("RUSTFETCH_PARITY_VERSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::from(slave_err))
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn failed: {err}"));
+
+        let mut out: Vec<u8> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reader = &master;
+        while Instant::now() < deadline {
+            let mut fds = [rustix::event::PollFd::new(&master, rustix::event::PollFlags::IN)];
+            if !rustix::event::poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })).is_ok_and(|n| n > 0) {
+                if child.try_wait().is_ok_and(|status| status.is_some()) {
+                    break;
+                }
+                continue;
+            }
+            let mut buf = [0u8; 4096];
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        let status = child.wait().unwrap_or_else(|err| panic!("wait failed: {err}"));
+        assert!(!status.success(), "invalid fake accepted under PTY: {}", String::from_utf8_lossy(&out));
+        for needle in [&b"\x1b[?1049h"[..], b"\x1b[?7l", b"\x1b[?25l"] {
+            assert!(
+                !out.windows(needle.len()).any(|w| w == needle),
+                "terminal was set up before the usage error: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        assert!(
+            String::from_utf8_lossy(&out).contains("usage"),
+            "no usage message on PTY: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 }
