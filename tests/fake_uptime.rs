@@ -180,6 +180,29 @@ fn cli_fake_overrides_invalid_config_values() {
 }
 
 #[test]
+fn config_exact_overrides_invalid_cli_boot_time() {
+    // Mirror image of cli_fake_overrides_invalid_config_values: a
+    // config exact duration wins over the CLI boot option at runtime,
+    // so validation must not reject the unread CLI boot value.
+    let config = write_config("{\"modules\":[{\"type\":\"uptime\",\"fakeUptime\":\"2 days\"}]}");
+    let (pipe, stderr, ok) = run(
+        &[
+            "-c",
+            config.to_str().unwrap_or_else(|| panic!("config path is not UTF-8: {}", config.display())),
+            "--pipe",
+            "--logo",
+            "none",
+            "--uptime-fake-boot-time",
+            "banana",
+        ],
+        false,
+    );
+    assert!(ok, "config exact should shadow invalid CLI boot: {stderr}");
+    assert!(pipe.contains("Uptime: 2 days"), "config exact did not win: {pipe}");
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
 fn parity_mode_ignores_fake_uptime() {
     let (pipe, stderr, ok) = run(
         &["--pipe", "--structure", "Uptime", "--logo", "none", "--uptime-fake", "67 days"],
